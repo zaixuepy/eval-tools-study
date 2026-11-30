@@ -1,0 +1,10 @@
+# Node / Rust / Python 构建产物
+node_modules/
+target/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS
+.DS_Store

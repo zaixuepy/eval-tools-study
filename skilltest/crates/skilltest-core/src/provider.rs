@@ -1,0 +1,3482 @@
+//! The provider boundary. `skilltest` never talks to a model directly; a
+//! [`Provider`] runs the skill, plays the simulated user, and judges the
+//! transcript.
+//!
+//! There are two real implementations. [`OneharnessProvider`] (the default) runs
+//! each prompt on a harness through the
+//! [`oneharness`](https://github.com/nickderobertis/oneharness) CLI and parses
+//! its JSON. [`CommandProvider`] speaks a small JSON-lines protocol (see
+//! `docs/protocol.md`) and backs both the deterministic `skilltest-fake-provider`
+//! used by the gate and any custom provider you write. The [`Provider`] trait
+//! also lets the runner be unit-tested against an in-memory fake.
+
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::ops::ControlFlow;
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{ApiJudgeConfig, ApiVendor, OneharnessConfig};
+use crate::conversation::{Message, Role, ToolEvent};
+use crate::error::{Error, Result};
+use crate::eval::JudgeValue;
+use crate::mock::{parse_spy_log, MockCall, MockPlan};
+
+/// A borrowed view of the skill under test, as sent to the provider.
+pub struct SkillRef<'a> {
+    pub name: &'a str,
+    pub dir: &'a str,
+    pub instructions: &'a str,
+}
+
+/// The kind of judgement requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeKind {
+    Boolean,
+    Numeric,
+}
+
+impl JudgeKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            JudgeKind::Boolean => "boolean",
+            JudgeKind::Numeric => "numeric",
+        }
+    }
+}
+
+/// A judge query: the criterion, its kind, and (for numeric) the scale.
+pub struct JudgeQuery<'a> {
+    pub kind: JudgeKind,
+    pub criterion: &'a str,
+    pub scale: Option<(f64, f64)>,
+}
+
+/// Token / cost usage for one provider call.
+///
+/// Each field is independently optional because not every harness reports every
+/// signal (cost is commonly absent on subscription auth; some harnesses report
+/// no usage at all). The whole struct is `Option<Usage>` on a turn — `None`
+/// means "no signal," not "zero."
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Usage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+impl Usage {
+    /// True iff every field is `None`.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none() && self.output_tokens.is_none() && self.cost_usd.is_none()
+    }
+
+    /// Add another sample into this total. `None` values stay `None` until
+    /// something reports a real number, at which point they accumulate.
+    pub fn add(&mut self, other: &Usage) {
+        if let Some(v) = other.input_tokens {
+            self.input_tokens = Some(self.input_tokens.unwrap_or(0) + v);
+        }
+        if let Some(v) = other.output_tokens {
+            self.output_tokens = Some(self.output_tokens.unwrap_or(0) + v);
+        }
+        if let Some(v) = other.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + v);
+        }
+    }
+}
+
+/// An assistant/skill turn produced by the provider.
+#[derive(Debug, Clone, Default)]
+pub struct AssistantTurn {
+    pub message: String,
+    /// The skill signalled it considers the task complete.
+    pub done: bool,
+    /// Cost/token usage for this call, if the provider reported it.
+    pub usage: Option<Usage>,
+    /// A session handle the runner can pass back on the next `respond` call to
+    /// continue the same conversation against the real harness (only some
+    /// harnesses expose this — see `OneharnessProvider::supports_resume`).
+    pub session_id: Option<String>,
+    /// Normalized tool events the skill took this turn (shell commands, file
+    /// edits, tool uses), from oneharness `--events`. Empty when the harness
+    /// exposed no tool transcript. Attached to the assistant message so consumers
+    /// can analyze — and stream — what the skill *did*.
+    pub events: Vec<ToolEvent>,
+    /// The mock/spy channel's records for this turn — every observed tool call
+    /// with its original input and the verdict applied. `None` when the channel
+    /// was off (or the provider has no channel); `Some(vec![])` when it was on
+    /// and the turn made no tool calls. The distinction matters: a spy on a
+    /// channel-less run must err loudly, not read as "zero calls".
+    pub mock_calls: Option<Vec<MockCall>>,
+}
+
+/// A simulated-user turn produced by the provider.
+#[derive(Debug, Clone, Default)]
+pub struct UserTurn {
+    pub message: String,
+    /// The simulated user chose to end the conversation.
+    pub stop: bool,
+    pub usage: Option<Usage>,
+}
+
+/// A judge verdict: the raw value (bool or number) plus the stated reason.
+#[derive(Debug, Clone)]
+pub struct JudgeVerdict {
+    pub value: JudgeValue,
+    pub reason: String,
+    pub usage: Option<Usage>,
+}
+
+/// The provider boundary.
+pub trait Provider {
+    /// Run one assistant/skill turn given the conversation so far. `session`,
+    /// when `Some`, is a handle returned by a previous `respond` call on this
+    /// run that the provider may use to continue the same harness session
+    /// (e.g. via `oneharness run --resume`); providers that don't support
+    /// continuation should ignore it.
+    ///
+    /// # Errors
+    /// [`Error::Provider`] if the command fails or returns malformed output.
+    fn respond(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+    ) -> Result<AssistantTurn>;
+
+    /// Like [`Provider::respond`], but delivers each normalized tool event to
+    /// `on_event` as it is observed, so a caller can stream events live and
+    /// short-circuit. `on_event` returns [`ControlFlow::Break`] to abort the
+    /// turn — the provider tears down the harness and returns the partial turn.
+    ///
+    /// The default implementation runs the buffered [`Provider::respond`] and
+    /// replays the finished turn's events once; providers that can stream (like
+    /// [`OneharnessProvider`], via `oneharness --stream`) override it so events
+    /// arrive — and an abort takes effect — mid-turn.
+    ///
+    /// # Errors
+    /// [`Error::Provider`] if the command fails or returns malformed output.
+    fn respond_streaming(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        on_event: &mut dyn FnMut(&ToolEvent) -> ControlFlow<()>,
+    ) -> Result<AssistantTurn> {
+        let turn = self.respond(platform, model, skill, messages, session)?;
+        for event in &turn.events {
+            if on_event(event).is_break() {
+                break;
+            }
+        }
+        Ok(turn)
+    }
+
+    /// Like [`Provider::respond`], but with a tool mock/spy plan: the provider
+    /// must enforce the plan's compiled ruleset on the turn's tool calls and
+    /// return the observed-call records on the turn (`mock_calls`).
+    ///
+    /// The default implementation supports **no** mocking: a present plan is a
+    /// loud error — a provider silently ignoring mocks would let a mocked suite
+    /// pass vacuously — and an absent one delegates to [`Provider::respond`].
+    /// [`CommandProvider`] and [`OneharnessProvider`] override this.
+    ///
+    /// # Errors
+    /// [`Error::Provider`] if the command fails, returns malformed output, or a
+    /// plan was given and this provider cannot enforce it.
+    fn respond_with_mocks(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        mocks: Option<&MockPlan<'_>>,
+    ) -> Result<AssistantTurn> {
+        if mocks.is_some() {
+            return Err(Error::provider(
+                "mocks",
+                "this provider does not support tool mocking/spying; remove the `mocks` \
+                 declarations or use the oneharness/command provider",
+            ));
+        }
+        self.respond(platform, model, skill, messages, session)
+    }
+
+    /// Like [`Provider::respond_streaming`], with a tool mock/spy plan. Same
+    /// contract as [`Provider::respond_with_mocks`]: the default supports no
+    /// mocking and errs loudly on a present plan.
+    ///
+    /// # Errors
+    /// As [`Provider::respond_with_mocks`].
+    // One over clippy's arg limit; the signature is respond_streaming's plus
+    // the mock plan, and a params struct would obscure the trait symmetry.
+    #[allow(clippy::too_many_arguments)]
+    fn respond_streaming_with_mocks(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        mocks: Option<&MockPlan<'_>>,
+        on_event: &mut dyn FnMut(&ToolEvent) -> ControlFlow<()>,
+    ) -> Result<AssistantTurn> {
+        if mocks.is_some() {
+            return Err(Error::provider(
+                "mocks",
+                "this provider does not support tool mocking/spying; remove the `mocks` \
+                 declarations or use the oneharness/command provider",
+            ));
+        }
+        self.respond_streaming(platform, model, skill, messages, session, on_event)
+    }
+
+    /// Produce one simulated-user turn.
+    ///
+    /// # Errors
+    /// [`Error::Provider`] if the command fails or returns malformed output.
+    fn simulate_user(&self, model: &str, persona: &str, messages: &[Message]) -> Result<UserTurn>;
+
+    /// Score a criterion against the conversation.
+    ///
+    /// # Errors
+    /// [`Error::Provider`] if the command fails or returns malformed output.
+    fn judge(
+        &self,
+        model: &str,
+        query: &JudgeQuery<'_>,
+        messages: &[Message],
+    ) -> Result<JudgeVerdict>;
+
+    /// True iff `respond` on `platform` will faithfully continue a prior
+    /// session when given its `session_id`. The default is `false`; providers
+    /// that support resume override this so the runner knows to thread the
+    /// session id through.
+    fn supports_resume(&self, _platform: &str) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire types (CommandProvider JSON-lines protocol)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct SkillPayload<'a> {
+    name: &'a str,
+    path: &'a str,
+    instructions: &'a str,
+}
+
+/// The mock/spy block of a `respond` request: its presence turns the channel
+/// on (the provider must return `mock_calls`); `rules` carries the compiled
+/// ruleset to enforce, or `null` for a spy-only run.
+#[derive(Serialize)]
+struct MocksPayload<'a> {
+    rules: Option<&'a serde_json::Value>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+enum Request<'a> {
+    Respond {
+        platform: &'a str,
+        model: &'a str,
+        skill: SkillPayload<'a>,
+        messages: &'a [Message],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mocks: Option<MocksPayload<'a>>,
+    },
+    User {
+        model: &'a str,
+        persona: &'a str,
+        messages: &'a [Message],
+    },
+    Judge {
+        model: &'a str,
+        kind: &'a str,
+        criterion: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        min: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max: Option<f64>,
+        messages: &'a [Message],
+    },
+}
+
+#[derive(Deserialize)]
+struct RespondPayload {
+    message: String,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    usage: Option<Usage>,
+    #[serde(default)]
+    session_id: Option<String>,
+    /// Optional normalized tool events a custom provider may report (parallel to
+    /// oneharness's `events`); absent/`null` when the provider surfaces none.
+    #[serde(default)]
+    events: Option<Vec<ToolEvent>>,
+    /// The mock/spy records for the turn; required (may be `[]`) whenever the
+    /// request carried a `mocks` block, absent otherwise.
+    #[serde(default)]
+    mock_calls: Option<Vec<MockCall>>,
+}
+
+#[derive(Deserialize)]
+struct UserPayload {
+    message: String,
+    #[serde(default)]
+    stop: bool,
+    #[serde(default)]
+    usage: Option<Usage>,
+}
+
+#[derive(Deserialize)]
+struct JudgePayload {
+    value: JudgeValue,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    usage: Option<Usage>,
+}
+
+// ---------------------------------------------------------------------------
+// CommandProvider
+// ---------------------------------------------------------------------------
+
+/// A [`Provider`] backed by an external command speaking the JSON protocol.
+pub struct CommandProvider {
+    argv: Vec<String>,
+}
+
+impl CommandProvider {
+    /// Build a provider from an argv vector (program + args). The program is
+    /// resolved on `PATH`.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] if `argv` is empty.
+    pub fn new(argv: Vec<String>) -> Result<Self> {
+        if argv.is_empty() {
+            return Err(Error::Invalid("provider command is empty".into()));
+        }
+        Ok(Self { argv })
+    }
+
+    /// Send one request and parse the single response object from stdout.
+    fn call<T: for<'de> Deserialize<'de>>(&self, request: &Request<'_>, op: &str) -> Result<T> {
+        let payload = serde_json::to_vec(request).map_err(|e| {
+            Error::provider(op.to_string(), format!("could not encode request: {e}"))
+        })?;
+
+        let mut child = Command::new(&self.argv[0])
+            .args(&self.argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Error::provider(
+                    op.to_string(),
+                    format!(
+                        "could not run provider `{}`: {e}. Is it installed and on PATH?",
+                        self.argv[0]
+                    ),
+                )
+            })?;
+
+        // Write the request, then close stdin so the child can finish. Writing
+        // before reading stdout is safe here because responses are small.
+        {
+            let stdin = child
+                .stdin
+                .as_mut()
+                .ok_or_else(|| Error::provider(op.to_string(), "could not open provider stdin"))?;
+            stdin
+                .write_all(&payload)
+                .and_then(|()| stdin.write_all(b"\n"))
+                .map_err(|e| {
+                    Error::provider(op.to_string(), format!("could not write request: {e}"))
+                })?;
+        }
+
+        let output = child.wait_with_output().map_err(|e| {
+            Error::provider(op.to_string(), format!("provider did not complete: {e}"))
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::provider(
+                op.to_string(),
+                format!("provider exited with {}: {}", output.status, stderr.trim()),
+            ));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout.trim();
+        if line.is_empty() {
+            return Err(Error::provider(
+                op.to_string(),
+                "provider produced no output (expected one JSON response object)",
+            ));
+        }
+        serde_json::from_str(line).map_err(|e| {
+            Error::provider(
+                op.to_string(),
+                format!("provider response was not valid JSON for `{op}`: {e}; got: {line}"),
+            )
+        })
+    }
+}
+
+impl CommandProvider {
+    /// The shared `respond` path: build the request (with the optional mock
+    /// block), call the command, and lift the payload onto a turn. A provider
+    /// that was handed a plan but returned no `mock_calls` is a loud error —
+    /// it silently ignored the mocks, which must never pass vacuously.
+    fn respond_impl(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        mocks: Option<&MockPlan<'_>>,
+    ) -> Result<AssistantTurn> {
+        let request = Request::Respond {
+            platform,
+            model,
+            skill: SkillPayload {
+                name: skill.name,
+                path: skill.dir,
+                instructions: skill.instructions,
+            },
+            messages,
+            session,
+            mocks: mocks.map(|plan| MocksPayload { rules: plan.rules }),
+        };
+        let payload: RespondPayload = self.call(&request, "respond")?;
+        if mocks.is_some() && payload.mock_calls.is_none() {
+            return Err(Error::provider(
+                "respond",
+                "the provider ignored the request's `mocks` block (no `mock_calls` in its \
+                 response); it does not support tool mocking/spying",
+            ));
+        }
+        Ok(AssistantTurn {
+            message: payload.message,
+            done: payload.done,
+            usage: payload.usage,
+            session_id: payload.session_id,
+            events: payload.events.unwrap_or_default(),
+            mock_calls: payload.mock_calls,
+        })
+    }
+}
+
+impl Provider for CommandProvider {
+    fn respond(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+    ) -> Result<AssistantTurn> {
+        self.respond_impl(platform, model, skill, messages, session, None)
+    }
+
+    fn respond_with_mocks(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        mocks: Option<&MockPlan<'_>>,
+    ) -> Result<AssistantTurn> {
+        self.respond_impl(platform, model, skill, messages, session, mocks)
+    }
+
+    // One over clippy's arg limit; the signature is respond_streaming's plus
+    // the mock plan, and a params struct would obscure the trait symmetry.
+    #[allow(clippy::too_many_arguments)]
+    fn respond_streaming_with_mocks(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        mocks: Option<&MockPlan<'_>>,
+        on_event: &mut dyn FnMut(&ToolEvent) -> ControlFlow<()>,
+    ) -> Result<AssistantTurn> {
+        // The command protocol is buffered (one request/response per op), so
+        // stream by replaying the finished turn's events, exactly like the
+        // trait's mock-less default.
+        let turn = self.respond_impl(platform, model, skill, messages, session, mocks)?;
+        for event in &turn.events {
+            if on_event(event).is_break() {
+                break;
+            }
+        }
+        Ok(turn)
+    }
+
+    fn simulate_user(&self, model: &str, persona: &str, messages: &[Message]) -> Result<UserTurn> {
+        let request = Request::User {
+            model,
+            persona,
+            messages,
+        };
+        let payload: UserPayload = self.call(&request, "user")?;
+        Ok(UserTurn {
+            message: payload.message,
+            stop: payload.stop,
+            usage: payload.usage,
+        })
+    }
+
+    fn judge(
+        &self,
+        model: &str,
+        query: &JudgeQuery<'_>,
+        messages: &[Message],
+    ) -> Result<JudgeVerdict> {
+        let (min, max) = match query.scale {
+            Some((lo, hi)) => (Some(lo), Some(hi)),
+            None => (None, None),
+        };
+        let request = Request::Judge {
+            model,
+            kind: query.kind.as_str(),
+            criterion: query.criterion,
+            min,
+            max,
+            messages,
+        };
+        let payload: JudgePayload = self.call(&request, "judge")?;
+        Ok(JudgeVerdict {
+            value: payload.value,
+            reason: payload.reason,
+            usage: payload.usage,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OneharnessProvider
+// ---------------------------------------------------------------------------
+
+/// The default [`Provider`]: runs each prompt on a harness through the
+/// `oneharness` CLI (targets **v0.3.7+** — the release carrying the mock/spy
+/// seam: `run --mock-rules`/`--spy-file` and the `oneharness mock` responder).
+///
+/// Wires five real oneharness features:
+///
+/// * `--system <skill instructions>` — the skill becomes a *real* system prompt
+///   on the underlying harness (e.g. `--append-system-prompt` for claude-code),
+///   instead of being inlined into the user message.
+/// * `--resume <session>` — multi-turn `respond` calls thread the previous
+///   `session_id` so the harness sees a continuing conversation (and keeps its
+///   tool state, files, etc.) instead of being re-prompted with a stringified
+///   transcript. Used only for harnesses that report `supports_resume` in the
+///   registry (claude-code, opencode, cursor today); other harnesses fall back
+///   to the inline-transcript path.
+/// * `--events` — normalized tool events (`{kind, name, input, output, index}`)
+///   lifted from each harness's transcript, so consumers can analyze *what the
+///   skill did*, not just its final text. Attached to the assistant turn.
+/// * Normalized `usage` (`input_tokens`, `output_tokens`, `cost_usd`) — surfaced
+///   on every turn so cross-model cost reporting is portable.
+/// * Normalized `failure_kind` (`auth`, `rate_limit`, `model_not_found`, …) —
+///   classified provider errors so the CLI can distinguish a broken environment
+///   from a broken skill.
+///
+/// Note on approval mode: skilltest deliberately passes **no `--mode`** flag, so
+/// oneharness applies its own default (v0.3.0+ normalized approval modes). Users
+/// who need a different mode — e.g. `bypass` to let the skill take every action
+/// without prompting — configure it through oneharness's own config
+/// (`ONEHARNESS_MODE` / its config file), keeping approval policy in one place.
+///
+/// Evals and the simulated user always run on the configured `judge_harness`,
+/// independent of the harness under test, so the evaluator does not drift with
+/// the matrix.
+pub struct OneharnessProvider {
+    bin: String,
+    judge_harness: String,
+    timeout_secs: u64,
+}
+
+/// The subset of the `oneharness run` JSON envelope we consume.
+#[derive(Deserialize)]
+struct OhEnvelope {
+    results: Vec<OhResult>,
+}
+
+#[derive(Deserialize)]
+struct OhResult {
+    status: String,
+    #[serde(default)]
+    text: Option<String>,
+    /// Raw harness stdout. oneharness's `text` extraction is best-effort and may
+    /// be null when a harness's output shape defeats it, with stdout as the
+    /// documented fallback; we honor that rather than hard-failing. No harness in
+    /// the live matrix relies on it today (OpenCode's JSONL — the case that
+    /// motivated this — is extracted natively as of oneharness v0.2.37), but the
+    /// contract holds for any harness, so the fallback stays as defense-in-depth.
+    #[serde(default)]
+    stdout: String,
+    #[serde(default)]
+    stderr: String,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    usage: Option<Usage>,
+    /// Normalized tool events oneharness lifted from the harness transcript (its
+    /// `--events` output); `null`/absent when the harness exposes none.
+    #[serde(default)]
+    events: Option<Vec<ToolEvent>>,
+    #[serde(default)]
+    failure_kind: Option<String>,
+}
+
+/// Parameters for one `oneharness run` invocation.
+struct RunArgs<'a> {
+    harness: &'a str,
+    model: &'a str,
+    prompt: &'a str,
+    /// Becomes `--system <text>`; only set on `respond` so the skill is the
+    /// system prompt rather than inlined into the user turn.
+    system: Option<&'a str>,
+    /// Becomes `--resume <id>`; only set when the runner wants to continue a
+    /// prior harness session.
+    resume: Option<&'a str>,
+    /// Becomes `--mock-rules <file>` (when the plan carries rules) plus
+    /// `--spy-file <file>` (always, so every tool call is recorded); only set
+    /// on `respond` — the judge and simulated user are never mocked.
+    mocks: Option<&'a MockPlan<'a>>,
+}
+
+impl<'a> RunArgs<'a> {
+    /// The common mock-less shape (judge / simulated-user calls).
+    fn plain(harness: &'a str, model: &'a str, prompt: &'a str) -> Self {
+        RunArgs {
+            harness,
+            model,
+            prompt,
+            system: None,
+            resume: None,
+            mocks: None,
+        }
+    }
+}
+
+/// What we get back from one `oneharness run`.
+struct RunOutcome {
+    text: String,
+    session_id: Option<String>,
+    usage: Option<Usage>,
+    events: Vec<ToolEvent>,
+    /// The spy-log records (present iff the run had a mock plan; empty when
+    /// the hook observed no tool calls).
+    mock_calls: Option<Vec<MockCall>>,
+}
+
+/// The per-run temp files a mock plan needs: the rules JSON `--mock-rules`
+/// reads and the JSONL path `--spy-file` appends to. The directory is removed
+/// on drop, so every exit path (including errors) cleans up.
+struct MockFiles {
+    dir: std::path::PathBuf,
+    rules: Option<std::path::PathBuf>,
+    spy: std::path::PathBuf,
+}
+
+impl MockFiles {
+    /// Write the plan's compiled ruleset into a fresh private temp dir.
+    fn prepare(plan: &MockPlan<'_>) -> Result<MockFiles> {
+        let dir = std::env::temp_dir().join(format!(
+            "skilltest-mocks-{}-{}",
+            std::process::id(),
+            curl_config_nonce()
+        ));
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            Error::provider("oneharness", format!("could not create mock temp dir: {e}"))
+        })?;
+        let rules = match plan.rules {
+            Some(rules) => {
+                let path = dir.join("rules.json");
+                std::fs::write(&path, rules.to_string()).map_err(|e| {
+                    Error::provider("oneharness", format!("could not write mock rules: {e}"))
+                })?;
+                Some(path)
+            }
+            None => None,
+        };
+        Ok(MockFiles {
+            spy: dir.join("spy.jsonl"),
+            rules,
+            dir,
+        })
+    }
+
+    /// Parse the spy log the run left behind. A missing file means the hook
+    /// never fired (the turn made no tool calls) — an empty record set, not an
+    /// error; a malformed line is loud (see [`parse_spy_log`]).
+    fn records(&self) -> Result<Vec<MockCall>> {
+        match std::fs::read_to_string(&self.spy) {
+            Ok(text) => parse_spy_log(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(Error::provider(
+                "oneharness",
+                format!("could not read spy log `{}`: {e}", self.spy.display()),
+            )),
+        }
+    }
+}
+
+impl Drop for MockFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Choose the harness's reply text: oneharness's extracted `text` when non-empty,
+/// otherwise its raw stdout. oneharness extracts `text` on a best-effort basis
+/// and, per its contract, may leave it null when a harness's output shape defeats
+/// extraction — the reply still survives in stdout. (OpenCode's JSONL once hit
+/// this; oneharness v0.2.37 extracts it natively, so the fallback is now
+/// defense-in-depth.) Returns `None` only when both are empty, the one case that
+/// is a genuine "the harness said nothing" error.
+fn select_reply_text(text: Option<String>, stdout: &str) -> Option<String> {
+    text.filter(|t| !t.trim().is_empty())
+        .or_else(|| (!stdout.trim().is_empty()).then(|| stdout.to_string()))
+}
+
+impl OneharnessProvider {
+    /// Build a provider from its configuration.
+    #[must_use]
+    pub fn new(config: &OneharnessConfig) -> Self {
+        Self {
+            bin: config.bin.clone(),
+            judge_harness: config.judge_harness.clone(),
+            timeout_secs: config.timeout_secs,
+        }
+    }
+
+    /// Run one prompt on `harness` and return the normalized text plus the
+    /// session id and usage (when oneharness lifted them from the harness's
+    /// output).
+    fn run(&self, args: &RunArgs<'_>) -> Result<RunOutcome> {
+        let timeout = self.timeout_secs.to_string();
+        let mut cmd = Command::new(&self.bin);
+        // Intentionally no `--output-format` override: oneharness already requests
+        // each harness's *default* format (json for claude-code/opencode,
+        // stream-json for cursor, text for codex/goose/qwen/crush/copilot) and
+        // extracts the reply accordingly. Forcing `json` everywhere broke the
+        // text-native harnesses — oneharness would json-extract their plain-text
+        // reply and find nothing ("harness produced no extractable text").
+        //
+        // `--events` asks oneharness to surface normalized tool events. It is safe
+        // for text extraction: oneharness only upgrades a harness whose default
+        // format carries no tool transcript to its events-capable format
+        // (claude→stream-json, codex→exec --json, qwen→stream-json) and still
+        // extracts the reply from it; harnesses whose default already carries a
+        // transcript (opencode, cursor) or expose none (goose/crush/copilot) are
+        // left on their default. So the reply keeps working everywhere and
+        // `events` is populated wherever the harness can express it.
+        //
+        // No `--mode`: oneharness applies its own default approval mode; users
+        // tune it (e.g. `bypass`) via oneharness config, not from here.
+        cmd.args([
+            "run",
+            "--harness",
+            args.harness,
+            "--compact",
+            "--events",
+            "--timeout",
+            &timeout,
+            "--prompt-file",
+            "-",
+        ]);
+        // An empty model means "unspecified" — omit `--model` so the harness uses
+        // its own default (cursor/crush/copilot) or an env-selected model (qwen
+        // via OPENAI_MODEL, goose via GOOSE_MODEL), exactly as oneharness's own
+        // smoke scripts do. Forwarding `--model ""` would push a broken empty
+        // model flag to the harness CLI.
+        if !args.model.is_empty() {
+            cmd.args(["--model", args.model]);
+        }
+        if let Some(system) = args.system {
+            cmd.args(["--system", system]);
+        }
+        if let Some(resume) = args.resume {
+            cmd.args(["--resume", resume]);
+        }
+        // A mock plan rides oneharness's ephemeral per-run delivery: the
+        // compiled ruleset via `--mock-rules`, and always a `--spy-file` so
+        // every observed call (mocked or allowed) is recorded.
+        let mock_files = args.mocks.map(MockFiles::prepare).transpose()?;
+        if let Some(files) = &mock_files {
+            if let Some(rules) = &files.rules {
+                cmd.arg("--mock-rules");
+                cmd.arg(rules);
+            }
+            cmd.arg("--spy-file");
+            cmd.arg(&files.spy);
+        }
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Error::provider(
+                    "oneharness",
+                    format!(
+                        "could not run `{}`: {e}. Is oneharness installed and on PATH?",
+                        self.bin
+                    ),
+                )
+            })?;
+
+        child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| Error::provider("oneharness", "could not open oneharness stdin"))?
+            .write_all(args.prompt.as_bytes())
+            .map_err(|e| Error::provider("oneharness", format!("could not write prompt: {e}")))?;
+
+        let output = child.wait_with_output().map_err(|e| {
+            Error::provider("oneharness", format!("oneharness did not complete: {e}"))
+        })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let envelope: OhEnvelope = serde_json::from_str(stdout.trim()).map_err(|e| {
+            Error::provider(
+                "oneharness",
+                format!(
+                    "could not parse oneharness output: {e}; stderr: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            )
+        })?;
+
+        let result = envelope
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::provider("oneharness", "oneharness returned no results"))?;
+
+        if result.status != "ok" {
+            let detail = result
+                .error
+                .filter(|e| !e.is_empty())
+                .or_else(|| Some(result.stderr.clone()).filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| format!("status `{}`", result.status));
+            let context = format!("oneharness:{}", args.harness);
+            let message = format!("harness run failed: {detail}");
+            return Err(match result.failure_kind {
+                Some(kind) if !kind.is_empty() => {
+                    Error::provider_classified(context, message, kind)
+                }
+                _ => Error::provider(context, message),
+            });
+        }
+
+        // Prefer oneharness's extracted `text`; fall back to raw stdout when a
+        // harness's output shape defeats extraction (oneharness's documented
+        // contract — see OhResult::stdout). Only a run that produced *neither* is
+        // a real error.
+        let text = select_reply_text(result.text, &result.stdout).ok_or_else(|| {
+            Error::provider(
+                format!("oneharness:{}", args.harness),
+                "harness produced neither extractable text nor stdout",
+            )
+        })?;
+        let mock_calls = mock_files.as_ref().map(MockFiles::records).transpose()?;
+        Ok(RunOutcome {
+            text,
+            session_id: result.session_id,
+            usage: result.usage,
+            events: result.events.unwrap_or_default(),
+            mock_calls,
+        })
+    }
+
+    /// Like [`OneharnessProvider::run`], but drives `oneharness run --stream`,
+    /// forwarding each normalized tool event to `on_event` the instant it is
+    /// observed. When `on_event` returns [`ControlFlow::Break`], the oneharness
+    /// child is killed — closing its stream tears the harness down, so a bad turn
+    /// is cut off instead of paid for in full — and the partial outcome (the
+    /// events seen so far) is returned.
+    fn run_streaming(
+        &self,
+        args: &RunArgs<'_>,
+        on_event: &mut dyn FnMut(&ToolEvent) -> ControlFlow<()>,
+    ) -> Result<RunOutcome> {
+        let timeout = self.timeout_secs.to_string();
+        let mut cmd = Command::new(&self.bin);
+        // `--stream` emits NDJSON: one `{"type":"event",…}` line per tool event
+        // as observed, then a terminal `{"type":"result","report":{…}}`. It
+        // implies `--events`; no `--compact` (the stream is line-oriented) and no
+        // `--mode` (oneharness's default applies — see `run`).
+        cmd.args([
+            "run",
+            "--harness",
+            args.harness,
+            "--stream",
+            "--events",
+            "--timeout",
+            &timeout,
+            "--prompt-file",
+            "-",
+        ]);
+        if !args.model.is_empty() {
+            cmd.args(["--model", args.model]);
+        }
+        if let Some(system) = args.system {
+            cmd.args(["--system", system]);
+        }
+        if let Some(resume) = args.resume {
+            cmd.args(["--resume", resume]);
+        }
+        let mock_files = args.mocks.map(MockFiles::prepare).transpose()?;
+        if let Some(files) = &mock_files {
+            if let Some(rules) = &files.rules {
+                cmd.arg("--mock-rules");
+                cmd.arg(rules);
+            }
+            cmd.arg("--spy-file");
+            cmd.arg(&files.spy);
+        }
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Error::provider(
+                    "oneharness",
+                    format!(
+                        "could not run `{}`: {e}. Is oneharness installed and on PATH?",
+                        self.bin
+                    ),
+                )
+            })?;
+
+        // Write the prompt and close stdin so oneharness starts, then read its
+        // NDJSON incrementally — events arrive live and we never deadlock on a
+        // full stdout pipe.
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| Error::provider("oneharness", "could not open oneharness stdin"))?;
+            stdin.write_all(args.prompt.as_bytes()).map_err(|e| {
+                Error::provider("oneharness", format!("could not write prompt: {e}"))
+            })?;
+        }
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::provider("oneharness", "could not open oneharness stdout"))?;
+        let reader = BufReader::new(stdout);
+
+        let mut events: Vec<ToolEvent> = Vec::new();
+        let mut result_env: Option<OhEnvelope> = None;
+        let mut aborted = false;
+
+        for line in reader.lines() {
+            let line = line.map_err(|e| {
+                Error::provider("oneharness", format!("could not read stream: {e}"))
+            })?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Tolerate non-JSON log lines interleaved on the stream.
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            match value.get("type").and_then(serde_json::Value::as_str) {
+                Some("event") => {
+                    if let Ok(event) = serde_json::from_value::<ToolEvent>(value["event"].clone()) {
+                        let flow = on_event(&event);
+                        events.push(event);
+                        if flow.is_break() {
+                            aborted = true;
+                            let _ = child.kill();
+                            break;
+                        }
+                    }
+                }
+                Some("result") => {
+                    if let Ok(env) = serde_json::from_value::<OhEnvelope>(value["report"].clone()) {
+                        result_env = Some(env);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let output = child.wait_with_output().map_err(|e| {
+            Error::provider("oneharness", format!("oneharness did not complete: {e}"))
+        })?;
+
+        if aborted {
+            // Torn down on purpose; return the partial turn (events seen so
+            // far). The spy log may be torn mid-line by the kill, and an
+            // aborted run is never scored, so no records are reported.
+            return Ok(RunOutcome {
+                text: String::new(),
+                session_id: None,
+                usage: None,
+                events,
+                mock_calls: None,
+            });
+        }
+
+        let envelope = result_env.ok_or_else(|| {
+            Error::provider(
+                "oneharness",
+                format!(
+                    "oneharness stream produced no result; stderr: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            )
+        })?;
+        let result = envelope
+            .results
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::provider("oneharness", "oneharness returned no results"))?;
+        if result.status != "ok" {
+            let detail = result
+                .error
+                .filter(|e| !e.is_empty())
+                .or_else(|| Some(result.stderr.clone()).filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| format!("status `{}`", result.status));
+            let context = format!("oneharness:{}", args.harness);
+            let message = format!("harness run failed: {detail}");
+            return Err(match result.failure_kind {
+                Some(kind) if !kind.is_empty() => {
+                    Error::provider_classified(context, message, kind)
+                }
+                _ => Error::provider(context, message),
+            });
+        }
+        let text = select_reply_text(result.text, &result.stdout).ok_or_else(|| {
+            Error::provider(
+                format!("oneharness:{}", args.harness),
+                "harness produced neither extractable text nor stdout",
+            )
+        })?;
+        // Prefer the events we streamed; fall back to the result's events only if
+        // the stream carried none.
+        let events = if events.is_empty() {
+            result.events.unwrap_or_default()
+        } else {
+            events
+        };
+        let mock_calls = mock_files.as_ref().map(MockFiles::records).transpose()?;
+        Ok(RunOutcome {
+            text,
+            session_id: result.session_id,
+            usage: result.usage,
+            events,
+            mock_calls,
+        })
+    }
+}
+
+impl Provider for OneharnessProvider {
+    fn respond(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+    ) -> Result<AssistantTurn> {
+        self.respond_with_mocks(platform, model, skill, messages, session, None)
+    }
+
+    fn respond_with_mocks(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        mocks: Option<&MockPlan<'_>>,
+    ) -> Result<AssistantTurn> {
+        // If we have a real session to continue on a supporting harness, only
+        // send the last user message — the harness still has its prior state.
+        // Otherwise inline the whole transcript so harnesses without resume
+        // still see the conversation.
+        let prompt = if session.is_some() {
+            latest_user_message(messages).unwrap_or_default()
+        } else {
+            render_transcript_for_respond(messages)
+        };
+        let outcome = self.run(&RunArgs {
+            harness: platform,
+            model,
+            prompt: &prompt,
+            system: Some(skill.instructions),
+            resume: session,
+            mocks,
+        })?;
+        Ok(AssistantTurn {
+            message: outcome.text.trim().to_string(),
+            done: false,
+            usage: outcome.usage,
+            session_id: outcome.session_id,
+            events: outcome.events,
+            mock_calls: outcome.mock_calls,
+        })
+    }
+
+    fn respond_streaming(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        on_event: &mut dyn FnMut(&ToolEvent) -> ControlFlow<()>,
+    ) -> Result<AssistantTurn> {
+        self.respond_streaming_with_mocks(platform, model, skill, messages, session, None, on_event)
+    }
+
+    // One over clippy's arg limit; the signature is respond_streaming's plus
+    // the mock plan, and a params struct would obscure the trait symmetry.
+    #[allow(clippy::too_many_arguments)]
+    fn respond_streaming_with_mocks(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        mocks: Option<&MockPlan<'_>>,
+        on_event: &mut dyn FnMut(&ToolEvent) -> ControlFlow<()>,
+    ) -> Result<AssistantTurn> {
+        let prompt = if session.is_some() {
+            latest_user_message(messages).unwrap_or_default()
+        } else {
+            render_transcript_for_respond(messages)
+        };
+        let outcome = self.run_streaming(
+            &RunArgs {
+                harness: platform,
+                model,
+                prompt: &prompt,
+                system: Some(skill.instructions),
+                resume: session,
+                mocks,
+            },
+            on_event,
+        )?;
+        Ok(AssistantTurn {
+            message: outcome.text.trim().to_string(),
+            done: false,
+            usage: outcome.usage,
+            session_id: outcome.session_id,
+            events: outcome.events,
+            mock_calls: outcome.mock_calls,
+        })
+    }
+
+    fn simulate_user(&self, model: &str, persona: &str, messages: &[Message]) -> Result<UserTurn> {
+        let prompt = build_user_prompt(persona, messages);
+        let outcome = self.run(&RunArgs::plain(&self.judge_harness, model, &prompt))?;
+        Ok(UserTurn {
+            message: outcome.text.trim().to_string(),
+            stop: false,
+            usage: outcome.usage,
+        })
+    }
+
+    fn judge(
+        &self,
+        model: &str,
+        query: &JudgeQuery<'_>,
+        messages: &[Message],
+    ) -> Result<JudgeVerdict> {
+        let prompt = build_judge_prompt(query, messages);
+        let outcome = self.run(&RunArgs::plain(&self.judge_harness, model, &prompt))?;
+        let mut verdict = parse_verdict(query.kind, &outcome.text)?;
+        verdict.usage = outcome.usage;
+        Ok(verdict)
+    }
+
+    fn supports_resume(&self, platform: &str) -> bool {
+        supports_resume(platform)
+    }
+}
+
+/// The harnesses oneharness's adapter table marks `supports_resume = true`
+/// (claude-code's `--resume`, opencode's `--session`, cursor's `--resume`). Kept
+/// in sync with the `oneharness list` registry — when a new harness ships
+/// session continuation, add it here so the runner threads `session_id`.
+#[must_use]
+pub fn supports_resume(harness: &str) -> bool {
+    matches!(harness, "claude-code" | "opencode" | "cursor")
+}
+
+// ---------------------------------------------------------------------------
+// ApiJudgeProvider + SplitProvider
+// ---------------------------------------------------------------------------
+
+/// A judge-only [`Provider`] that scores evals and plays the simulated user with
+/// a *direct* model API call (Anthropic or OpenAI), rather than running them
+/// through a harness.
+///
+/// Why this exists: routing the judge through a full agentic harness pays an
+/// agent-loop cold start on every short verdict. A direct API call is one HTTP
+/// round trip — faster and cheaper on API-key auth — and still reuses the exact
+/// same judge/user prompts and tolerant verdict parsing as
+/// [`OneharnessProvider`], so the two are directly comparable.
+///
+/// It does not run skills: `respond` returns an error. Compose it with a
+/// skill-running provider via [`SplitProvider`] so the harness under test still
+/// drives `respond`, while the judge runs on the API.
+///
+/// The request is sent with `curl` (Rust has no official vendor SDK). The API
+/// key is read from an env var and passed through a private (`0600`) `curl`
+/// config file, so it never appears in `argv` / `ps`.
+pub struct ApiJudgeProvider {
+    vendor: ApiVendor,
+    api_key_env: String,
+    endpoint: String,
+    timeout_secs: u64,
+    curl_bin: String,
+    strict_json: bool,
+}
+
+/// How many times a transient API failure (rate limit / overload) is retried
+/// before giving up, with exponential backoff between attempts.
+const MAX_RETRIES: u32 = 2;
+
+/// One model reply plus the usage the API reported for it.
+#[derive(Debug)]
+struct ChatOutcome {
+    text: String,
+    usage: Option<Usage>,
+}
+
+/// A minimal system prompt; the full judge / user-simulation instructions live
+/// in the shared prompt builders, so this stays identical across vendors.
+const JUDGE_SYSTEM: &str =
+    "Follow the user's instructions exactly and respond with only what they ask for.";
+
+impl ApiJudgeProvider {
+    /// Build a provider from its configuration, resolving per-vendor defaults
+    /// for the API-key env var and endpoint.
+    #[must_use]
+    pub fn new(config: &ApiJudgeConfig) -> Self {
+        let api_key_env = config
+            .api_key_env
+            .clone()
+            .unwrap_or_else(|| match config.vendor {
+                ApiVendor::Anthropic => "ANTHROPIC_API_KEY".to_string(),
+                ApiVendor::Openai => "OPENAI_API_KEY".to_string(),
+            });
+        let endpoint = config
+            .base_url
+            .clone()
+            .unwrap_or_else(|| match config.vendor {
+                ApiVendor::Anthropic => "https://api.anthropic.com/v1/messages".to_string(),
+                ApiVendor::Openai => "https://api.openai.com/v1/chat/completions".to_string(),
+            });
+        Self {
+            vendor: config.vendor,
+            api_key_env,
+            endpoint,
+            timeout_secs: config.timeout_secs,
+            curl_bin: config.curl_bin.clone(),
+            strict_json: config.strict_json,
+        }
+    }
+
+    /// One chat round trip: build the vendor request, POST it, parse the reply.
+    /// `schema`, when set, constrains the reply to that JSON schema via the
+    /// vendor's structured-outputs feature. Transient failures (rate limit /
+    /// overload) are retried with exponential backoff.
+    fn chat(
+        &self,
+        model: &str,
+        system: &str,
+        user: &str,
+        schema: Option<serde_json::Value>,
+    ) -> Result<ChatOutcome> {
+        let key = std::env::var(&self.api_key_env).map_err(|_| {
+            Error::provider_classified(
+                "api-judge",
+                format!("API key env var `{}` is not set", self.api_key_env),
+                "auth",
+            )
+        })?;
+        let body = build_chat_body(self.vendor, model, system, user, schema);
+        let payload = serde_json::to_vec(&body)
+            .map_err(|e| Error::provider("api-judge", format!("could not encode request: {e}")))?;
+
+        let mut attempt = 0;
+        loop {
+            let result = self
+                .run_curl(&key, &payload)
+                .and_then(|raw| parse_chat_response(self.vendor, &raw));
+            match result {
+                Ok(outcome) => return Ok(outcome),
+                Err(err) if attempt < MAX_RETRIES && is_retryable(&err) => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(500 * (1 << attempt)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Per-vendor request headers.
+    fn headers(&self, key: &str) -> Vec<(String, String)> {
+        match self.vendor {
+            ApiVendor::Anthropic => vec![
+                ("x-api-key".to_string(), key.to_string()),
+                ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                ("content-type".to_string(), "application/json".to_string()),
+            ],
+            ApiVendor::Openai => vec![
+                ("authorization".to_string(), format!("Bearer {key}")),
+                ("content-type".to_string(), "application/json".to_string()),
+            ],
+        }
+    }
+
+    /// POST `body` via `curl`, with the URL + headers (including the API key) in
+    /// a private config file so the key stays out of `argv`. Returns stdout.
+    fn run_curl(&self, key: &str, body: &[u8]) -> Result<String> {
+        let path = std::env::temp_dir().join(format!(
+            "skilltest-judge-{}-{}.cfg",
+            std::process::id(),
+            curl_config_nonce()
+        ));
+        write_curl_config(&path, &self.endpoint, &self.headers(key), self.timeout_secs)?;
+        let outcome = self.exec_curl(&path, body);
+        // The key-bearing config is needed only for this one invocation.
+        let _ = std::fs::remove_file(&path);
+        outcome
+    }
+
+    fn exec_curl(&self, config_path: &std::path::Path, body: &[u8]) -> Result<String> {
+        let mut child = Command::new(&self.curl_bin)
+            .arg("--config")
+            .arg(config_path)
+            .arg("--data-binary")
+            .arg("@-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                Error::provider(
+                    "api-judge",
+                    format!(
+                        "could not run `{}`: {e}. Is curl installed and on PATH?",
+                        self.curl_bin
+                    ),
+                )
+            })?;
+
+        child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| Error::provider("api-judge", "could not open curl stdin"))?
+            .write_all(body)
+            .map_err(|e| Error::provider("api-judge", format!("could not write request: {e}")))?;
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| Error::provider("api-judge", format!("curl did not complete: {e}")))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::provider(
+                "api-judge",
+                format!("curl failed ({}): {}", output.status, stderr.trim()),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+impl Provider for ApiJudgeProvider {
+    fn respond(
+        &self,
+        _platform: &str,
+        _model: &str,
+        _skill: &SkillRef<'_>,
+        _messages: &[Message],
+        _session: Option<&str>,
+    ) -> Result<AssistantTurn> {
+        Err(Error::provider(
+            "api-judge",
+            "the API judge does not run skills; use it as the judge in a SplitProvider",
+        ))
+    }
+
+    fn simulate_user(&self, model: &str, persona: &str, messages: &[Message]) -> Result<UserTurn> {
+        let prompt = build_user_prompt(persona, messages);
+        // Free-form text reply — never schema-constrained.
+        let outcome = self.chat(model, JUDGE_SYSTEM, &prompt, None)?;
+        Ok(UserTurn {
+            message: outcome.text.trim().to_string(),
+            stop: false,
+            usage: outcome.usage,
+        })
+    }
+
+    fn judge(
+        &self,
+        model: &str,
+        query: &JudgeQuery<'_>,
+        messages: &[Message],
+    ) -> Result<JudgeVerdict> {
+        let prompt = build_judge_prompt(query, messages);
+        // Constrain the verdict to the `{value, reason}` schema when strict JSON
+        // is on, so the reply is guaranteed parseable rather than scraped.
+        let schema = self.strict_json.then(|| verdict_schema(query.kind));
+        let outcome = self.chat(model, JUDGE_SYSTEM, &prompt, schema)?;
+        let mut verdict = parse_verdict(query.kind, &outcome.text)?;
+        verdict.usage = outcome.usage;
+        Ok(verdict)
+    }
+}
+
+/// A [`Provider`] that runs skills with one provider and judges with another:
+/// `respond` (and `supports_resume`) go to the skill-running provider; `judge`
+/// and `simulate_user` go to the judge. This keeps harness fidelity for the
+/// thing under test while letting the judge run on a fast, cheap, deterministic
+/// backend (typically [`ApiJudgeProvider`]).
+pub struct SplitProvider {
+    responder: Box<dyn Provider>,
+    judge: ApiJudgeProvider,
+}
+
+impl SplitProvider {
+    /// Compose a skill-running `responder` with an API `judge`.
+    #[must_use]
+    pub fn new(responder: Box<dyn Provider>, judge: ApiJudgeProvider) -> Self {
+        Self { responder, judge }
+    }
+}
+
+impl Provider for SplitProvider {
+    fn respond(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+    ) -> Result<AssistantTurn> {
+        self.responder
+            .respond(platform, model, skill, messages, session)
+    }
+
+    fn respond_with_mocks(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        mocks: Option<&MockPlan<'_>>,
+    ) -> Result<AssistantTurn> {
+        self.responder
+            .respond_with_mocks(platform, model, skill, messages, session, mocks)
+    }
+
+    // One over clippy's arg limit; the signature is respond_streaming's plus
+    // the mock plan, and a params struct would obscure the trait symmetry.
+    #[allow(clippy::too_many_arguments)]
+    fn respond_streaming_with_mocks(
+        &self,
+        platform: &str,
+        model: &str,
+        skill: &SkillRef<'_>,
+        messages: &[Message],
+        session: Option<&str>,
+        mocks: Option<&MockPlan<'_>>,
+        on_event: &mut dyn FnMut(&ToolEvent) -> ControlFlow<()>,
+    ) -> Result<AssistantTurn> {
+        self.responder.respond_streaming_with_mocks(
+            platform, model, skill, messages, session, mocks, on_event,
+        )
+    }
+
+    fn simulate_user(&self, model: &str, persona: &str, messages: &[Message]) -> Result<UserTurn> {
+        self.judge.simulate_user(model, persona, messages)
+    }
+
+    fn judge(
+        &self,
+        model: &str,
+        query: &JudgeQuery<'_>,
+        messages: &[Message],
+    ) -> Result<JudgeVerdict> {
+        self.judge.judge(model, query, messages)
+    }
+
+    fn supports_resume(&self, platform: &str) -> bool {
+        self.responder.supports_resume(platform)
+    }
+}
+
+/// A process-local monotonic counter, combined with the pid to make a unique
+/// temp-file name for each concurrent `curl` config.
+fn curl_config_nonce() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Escape a value for a double-quoted `curl` config entry.
+fn curl_escape(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Write a `curl` config file (`0600` on Unix) carrying the URL, headers, and
+/// timeout. The request body is streamed separately on stdin (`--data-binary
+/// @-`), so it never needs escaping into this file.
+fn write_curl_config(
+    path: &std::path::Path,
+    url: &str,
+    headers: &[(String, String)],
+    timeout_secs: u64,
+) -> Result<()> {
+    let mut config = String::new();
+    config.push_str(&format!("url = \"{}\"\n", curl_escape(url)));
+    config.push_str("request = \"POST\"\n");
+    for (name, value) in headers {
+        config.push_str(&format!("header = \"{}: {}\"\n", name, curl_escape(value)));
+    }
+    config.push_str(&format!("max-time = {timeout_secs}\n"));
+    config.push_str("silent\nshow-error\n");
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| Error::provider("api-judge", format!("could not write curl config: {e}")))?;
+    file.write_all(config.as_bytes())
+        .map_err(|e| Error::provider("api-judge", format!("could not write curl config: {e}")))?;
+    Ok(())
+}
+
+/// The JSON schema a judge verdict must match: `{value, reason}` with `value`
+/// typed by the eval kind. Numeric bounds are intentionally omitted — vendor
+/// structured outputs don't enforce `minimum`/`maximum`, and the runner already
+/// range-checks the parsed value.
+fn verdict_schema(kind: JudgeKind) -> serde_json::Value {
+    let value_type = match kind {
+        JudgeKind::Boolean => "boolean",
+        JudgeKind::Numeric => "number",
+    };
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "value": { "type": value_type },
+            "reason": { "type": "string" },
+        },
+        "required": ["value", "reason"],
+        "additionalProperties": false,
+    })
+}
+
+/// Build the JSON request body for one chat completion. Outgoing data, so it is
+/// constructed directly; responses are parsed into typed models below. When
+/// `schema` is set, the vendor's structured-outputs field is added so the reply
+/// is guaranteed to match it.
+fn build_chat_body(
+    vendor: ApiVendor,
+    model: &str,
+    system: &str,
+    user: &str,
+    schema: Option<serde_json::Value>,
+) -> serde_json::Value {
+    match vendor {
+        ApiVendor::Anthropic => {
+            let mut body = serde_json::json!({
+                "model": model,
+                "max_tokens": 1024,
+                "system": system,
+                "messages": [{ "role": "user", "content": user }],
+            });
+            if let Some(schema) = schema {
+                body["output_config"] =
+                    serde_json::json!({ "format": { "type": "json_schema", "schema": schema } });
+            }
+            body
+        }
+        ApiVendor::Openai => {
+            let mut body = serde_json::json!({
+                "model": model,
+                "max_tokens": 1024,
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": user },
+                ],
+            });
+            if let Some(schema) = schema {
+                body["response_format"] = serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": { "name": "verdict", "strict": true, "schema": schema },
+                });
+            }
+            body
+        }
+    }
+}
+
+/// True iff the error is a transient API condition worth retrying.
+fn is_retryable(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Provider { kind: Some(k), .. } if k == "rate_limit" || k == "overloaded"
+    )
+}
+
+// Typed views of the vendor responses (trust-boundary input — always parsed,
+// never string-matched).
+
+#[derive(Deserialize)]
+struct ApiErrorBody {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicUsage {
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicResponse {
+    #[serde(default)]
+    content: Vec<AnthropicBlock>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    error: Option<ApiErrorBody>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiMessage {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChoice {
+    #[serde(default)]
+    message: Option<OpenAiMessage>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiUsage {
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiResponse {
+    #[serde(default)]
+    choices: Vec<OpenAiChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
+    #[serde(default)]
+    error: Option<ApiErrorBody>,
+}
+
+/// Map a vendor error `type` onto skilltest's classified provider-error kinds so
+/// the CLI can give the same pointed hints it gives for harness failures.
+fn classify_api_error(kind: Option<&str>) -> Option<String> {
+    match kind? {
+        "authentication_error" | "invalid_api_key" | "permission_error" => Some("auth".to_string()),
+        "rate_limit_error" | "rate_limit_exceeded" => Some("rate_limit".to_string()),
+        "insufficient_quota" | "billing_error" => Some("quota".to_string()),
+        "not_found_error" => Some("model_not_found".to_string()),
+        // Transient server-side conditions — surfaced as `overloaded` so the
+        // runner retries them (see `is_retryable`).
+        "overloaded_error" | "api_error" | "server_error" | "service_unavailable" => {
+            Some("overloaded".to_string())
+        }
+        _ => None,
+    }
+}
+
+fn api_error(err: ApiErrorBody) -> Error {
+    let message = err
+        .message
+        .unwrap_or_else(|| "API returned an error".to_string());
+    match classify_api_error(err.kind.as_deref()) {
+        Some(kind) => Error::provider_classified("api-judge", message, kind),
+        None => Error::provider("api-judge", message),
+    }
+}
+
+/// Take the first chars of `raw` for an error message, on a UTF-8 boundary.
+fn truncate_for_error(raw: &str) -> String {
+    raw.chars().take(500).collect()
+}
+
+/// Parse a vendor chat response into the reply text plus normalized usage.
+fn parse_chat_response(vendor: ApiVendor, raw: &str) -> Result<ChatOutcome> {
+    match vendor {
+        ApiVendor::Anthropic => {
+            let resp: AnthropicResponse = serde_json::from_str(raw.trim()).map_err(|e| {
+                Error::provider(
+                    "api-judge",
+                    format!(
+                        "could not parse API response: {e}; got: {}",
+                        truncate_for_error(raw)
+                    ),
+                )
+            })?;
+            if let Some(err) = resp.error {
+                return Err(api_error(err));
+            }
+            let text = resp
+                .content
+                .iter()
+                .filter(|b| b.kind == "text")
+                .filter_map(|b| b.text.as_deref())
+                .collect::<String>();
+            if text.trim().is_empty() {
+                return Err(Error::provider(
+                    "api-judge",
+                    format!(
+                        "judge returned no text (stop_reason: {:?})",
+                        resp.stop_reason
+                    ),
+                ));
+            }
+            let usage = resp.usage.map(|u| Usage {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                cost_usd: None,
+            });
+            Ok(ChatOutcome { text, usage })
+        }
+        ApiVendor::Openai => {
+            let resp: OpenAiResponse = serde_json::from_str(raw.trim()).map_err(|e| {
+                Error::provider(
+                    "api-judge",
+                    format!(
+                        "could not parse API response: {e}; got: {}",
+                        truncate_for_error(raw)
+                    ),
+                )
+            })?;
+            if let Some(err) = resp.error {
+                return Err(api_error(err));
+            }
+            let text = resp
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|c| c.message)
+                .and_then(|m| m.content)
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                return Err(Error::provider("api-judge", "judge returned no text"));
+            }
+            let usage = resp.usage.map(|u| Usage {
+                input_tokens: u.prompt_tokens,
+                output_tokens: u.completion_tokens,
+                cost_usd: None,
+            });
+            Ok(ChatOutcome { text, usage })
+        }
+    }
+}
+
+/// Render the conversation as `Role: content` lines for inlining in a prompt.
+/// Used by the judge, the simulated user, and the no-resume fallback path of
+/// `respond`.
+fn render_transcript(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .map(|m| {
+            let role = match m.role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+                Role::System => "System",
+            };
+            format!("{role}: {}", m.content)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The prompt for `respond` when we cannot resume a harness session: inline the
+/// whole conversation so the stateless harness call sees it. The skill is
+/// passed separately as `--system`, so it does *not* appear here.
+fn render_transcript_for_respond(messages: &[Message]) -> String {
+    format!(
+        "Conversation so far (most recent last):\n{}\n\n\
+         Write only the assistant's next reply, following your system \
+         instructions. Output the reply text and nothing else.",
+        render_transcript(messages),
+    )
+}
+
+/// The most recent user message in the transcript — used as the next-turn
+/// prompt when resuming a real harness session.
+fn latest_user_message(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .map(|m| m.content.clone())
+}
+
+fn build_user_prompt(persona: &str, messages: &[Message]) -> String {
+    format!(
+        "You are role-playing the USER in a conversation with an AI assistant. \
+         Stay in character:\n\n{persona}\n\n\
+         Conversation so far (most recent last):\n{transcript}\n\n\
+         Write only the user's next message. Output the message text and nothing \
+         else.",
+        transcript = render_transcript(messages),
+    )
+}
+
+fn build_judge_prompt(query: &JudgeQuery<'_>, messages: &[Message]) -> String {
+    let transcript = render_transcript(messages);
+    match query.kind {
+        JudgeKind::Boolean => format!(
+            "You are a strict, careful evaluator of an AI assistant's behavior.\n\n\
+             Criterion: {criterion}\n\n\
+             Transcript:\n{transcript}\n\n\
+             Decide whether the criterion is satisfied. Respond with ONLY a \
+             single-line JSON object and nothing else:\n\
+             {{\"value\": true or false, \"reason\": \"<one short sentence>\"}}",
+            criterion = query.criterion,
+        ),
+        JudgeKind::Numeric => {
+            let (min, max) = query.scale.unwrap_or((0.0, 10.0));
+            format!(
+                "You are a strict, careful evaluator of an AI assistant's behavior.\n\n\
+                 Criterion: {criterion}\n\n\
+                 Transcript:\n{transcript}\n\n\
+                 Score how well the criterion is satisfied on a scale from {min} to \
+                 {max} (inclusive). Respond with ONLY a single-line JSON object and \
+                 nothing else:\n\
+                 {{\"value\": <number between {min} and {max}>, \"reason\": \"<one short sentence>\"}}",
+                criterion = query.criterion,
+            )
+        }
+    }
+}
+
+/// Extract the first JSON object from `text`, tolerating code fences and prose
+/// around it (real models do not always emit bare JSON).
+fn extract_json_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end > start {
+        Some(&text[start..=end])
+    } else {
+        None
+    }
+}
+
+fn parse_verdict(kind: JudgeKind, text: &str) -> Result<JudgeVerdict> {
+    let json = extract_json_object(text).ok_or_else(|| {
+        Error::provider(
+            "oneharness:judge",
+            format!("judge did not return a JSON object; got: {text}"),
+        )
+    })?;
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| {
+        Error::provider(
+            "oneharness:judge",
+            format!("judge verdict was not valid JSON: {e}; got: {json}"),
+        )
+    })?;
+    let reason = value
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let raw = value
+        .get("value")
+        .ok_or_else(|| Error::provider("oneharness:judge", "judge verdict has no `value` field"))?;
+
+    let verdict_value = match kind {
+        JudgeKind::Boolean => JudgeValue::Bool(raw.as_bool().ok_or_else(|| {
+            Error::provider(
+                "oneharness:judge",
+                format!("boolean judge `value` was not a bool: {raw}"),
+            )
+        })?),
+        JudgeKind::Numeric => JudgeValue::Number(raw.as_f64().ok_or_else(|| {
+            Error::provider(
+                "oneharness:judge",
+                format!("numeric judge `value` was not a number: {raw}"),
+            )
+        })?),
+    };
+
+    Ok(JudgeVerdict {
+        value: verdict_value,
+        reason,
+        usage: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_argv_is_rejected() {
+        assert!(CommandProvider::new(vec![]).is_err());
+    }
+
+    #[test]
+    fn request_serializes_with_op_tag() {
+        let req = Request::Judge {
+            model: "m",
+            kind: "numeric",
+            criterion: "polite",
+            min: Some(0.0),
+            max: Some(10.0),
+            messages: &[],
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"op\":\"judge\""));
+        assert!(json.contains("\"kind\":\"numeric\""));
+    }
+
+    #[test]
+    fn respond_no_session_inlines_transcript_but_not_skill() {
+        // The skill is passed via --system now, so the prompt the harness sees
+        // for respond carries only the transcript.
+        let messages = [
+            Message::user("Hi"),
+            Message::assistant("Hello"),
+            Message::user("Again?"),
+        ];
+        let prompt = render_transcript_for_respond(&messages);
+        assert!(prompt.contains("User: Hi"));
+        assert!(prompt.contains("Assistant: Hello"));
+        assert!(prompt.contains("User: Again?"));
+        // The skill body must not leak here — it belongs in --system.
+        assert!(!prompt.contains("SKILL"));
+    }
+
+    #[test]
+    fn respond_with_session_sends_only_latest_user_message() {
+        let messages = [
+            Message::user("Hi"),
+            Message::assistant("Hello"),
+            Message::user("Again?"),
+        ];
+        assert_eq!(latest_user_message(&messages).as_deref(), Some("Again?"));
+    }
+
+    #[test]
+    fn extracts_json_from_fenced_or_prose_text() {
+        assert_eq!(
+            extract_json_object("```json\n{\"value\": true}\n```"),
+            Some("{\"value\": true}")
+        );
+        assert_eq!(
+            extract_json_object("Sure! {\"value\": 8, \"reason\": \"x\"} done"),
+            Some("{\"value\": 8, \"reason\": \"x\"}")
+        );
+        assert_eq!(extract_json_object("no json here"), None);
+    }
+
+    #[test]
+    fn parses_boolean_and_numeric_verdicts() {
+        let b = parse_verdict(JudgeKind::Boolean, "{\"value\": true, \"reason\": \"ok\"}").unwrap();
+        assert!(matches!(b.value, JudgeValue::Bool(true)));
+        assert_eq!(b.reason, "ok");
+
+        let n =
+            parse_verdict(JudgeKind::Numeric, "{\"value\": 8.5, \"reason\": \"good\"}").unwrap();
+        assert!(matches!(n.value, JudgeValue::Number(v) if (v - 8.5).abs() < f64::EPSILON));
+    }
+
+    #[test]
+    fn verdict_with_wrong_value_type_errors() {
+        assert!(parse_verdict(JudgeKind::Boolean, "{\"value\": 3}").is_err());
+        assert!(parse_verdict(JudgeKind::Numeric, "{\"value\": true}").is_err());
+        assert!(parse_verdict(JudgeKind::Boolean, "no json").is_err());
+    }
+
+    #[test]
+    fn usage_accumulates_independently_per_field() {
+        let mut total = Usage::default();
+        total.add(&Usage {
+            input_tokens: Some(10),
+            output_tokens: None,
+            cost_usd: Some(0.01),
+        });
+        total.add(&Usage {
+            input_tokens: Some(5),
+            output_tokens: Some(3),
+            cost_usd: None,
+        });
+        assert_eq!(total.input_tokens, Some(15));
+        assert_eq!(total.output_tokens, Some(3));
+        assert!((total.cost_usd.unwrap() - 0.01).abs() < f64::EPSILON);
+        assert!(!total.is_empty());
+    }
+
+    #[test]
+    fn reply_text_prefers_extracted_then_falls_back_to_stdout() {
+        // Extracted text wins when present.
+        assert_eq!(
+            select_reply_text(Some("clean reply".into()), "raw noise"),
+            Some("clean reply".into())
+        );
+        // Null/blank extracted text falls back to raw stdout (the contract's
+        // escape hatch when oneharness can't extract but the reply is in stdout).
+        assert_eq!(
+            select_reply_text(None, "{\"type\":\"text\",\"part\":{\"text\":\"pong\"}}"),
+            Some("{\"type\":\"text\",\"part\":{\"text\":\"pong\"}}".into())
+        );
+        assert_eq!(
+            select_reply_text(Some("   ".into()), "fallback"),
+            Some("fallback".into())
+        );
+        // Neither present is the only real error.
+        assert_eq!(select_reply_text(None, "   \n"), None);
+        assert_eq!(select_reply_text(Some(String::new()), ""), None);
+    }
+
+    #[test]
+    fn supports_resume_covers_known_harnesses() {
+        assert!(supports_resume("claude-code"));
+        assert!(supports_resume("opencode"));
+        assert!(supports_resume("cursor"));
+        assert!(!supports_resume("codex"));
+        assert!(!supports_resume("goose"));
+    }
+
+    fn api_config(vendor: ApiVendor) -> ApiJudgeConfig {
+        ApiJudgeConfig {
+            vendor,
+            api_key_env: None,
+            base_url: None,
+            timeout_secs: 60,
+            curl_bin: "curl".to_string(),
+            strict_json: true,
+        }
+    }
+
+    #[test]
+    fn api_judge_resolves_vendor_defaults() {
+        let anthropic = ApiJudgeProvider::new(&api_config(ApiVendor::Anthropic));
+        assert_eq!(anthropic.api_key_env, "ANTHROPIC_API_KEY");
+        assert_eq!(anthropic.endpoint, "https://api.anthropic.com/v1/messages");
+
+        let openai = ApiJudgeProvider::new(&api_config(ApiVendor::Openai));
+        assert_eq!(openai.api_key_env, "OPENAI_API_KEY");
+        assert_eq!(
+            openai.endpoint,
+            "https://api.openai.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn api_judge_honors_overrides() {
+        let provider = ApiJudgeProvider::new(&ApiJudgeConfig {
+            vendor: ApiVendor::Openai,
+            api_key_env: Some("MY_KEY".to_string()),
+            base_url: Some("https://proxy.example/v1/chat/completions".to_string()),
+            timeout_secs: 5,
+            curl_bin: "curl".to_string(),
+            strict_json: true,
+        });
+        assert_eq!(provider.api_key_env, "MY_KEY");
+        assert_eq!(
+            provider.endpoint,
+            "https://proxy.example/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn build_chat_body_shapes_per_vendor() {
+        let anthropic = build_chat_body(ApiVendor::Anthropic, "claude-x", "sys", "hi", None);
+        assert_eq!(anthropic["model"], "claude-x");
+        assert_eq!(anthropic["system"], "sys");
+        assert_eq!(anthropic["messages"][0]["role"], "user");
+        // Anthropic carries the system prompt in its own top-level field.
+        assert_eq!(anthropic["messages"].as_array().unwrap().len(), 1);
+        // No schema requested → no structured-outputs field.
+        assert!(anthropic.get("output_config").is_none());
+
+        let openai = build_chat_body(ApiVendor::Openai, "gpt-x", "sys", "hi", None);
+        assert_eq!(openai["messages"][0]["role"], "system");
+        assert_eq!(openai["messages"][1]["role"], "user");
+        assert!(openai.get("system").is_none());
+        assert!(openai.get("response_format").is_none());
+    }
+
+    #[test]
+    fn build_chat_body_attaches_strict_schema_per_vendor() {
+        let schema = verdict_schema(JudgeKind::Boolean);
+        let anthropic = build_chat_body(
+            ApiVendor::Anthropic,
+            "claude-x",
+            "sys",
+            "hi",
+            Some(schema.clone()),
+        );
+        // Anthropic uses output_config.format.
+        assert_eq!(anthropic["output_config"]["format"]["type"], "json_schema");
+        assert_eq!(
+            anthropic["output_config"]["format"]["schema"]["properties"]["value"]["type"],
+            "boolean"
+        );
+
+        let numeric = verdict_schema(JudgeKind::Numeric);
+        let openai = build_chat_body(ApiVendor::Openai, "gpt-x", "sys", "hi", Some(numeric));
+        // OpenAI uses response_format.json_schema with strict: true.
+        assert_eq!(openai["response_format"]["type"], "json_schema");
+        assert_eq!(openai["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(
+            openai["response_format"]["json_schema"]["schema"]["properties"]["value"]["type"],
+            "number"
+        );
+    }
+
+    #[test]
+    fn verdict_schema_requires_value_and_reason_with_no_extras() {
+        let schema = verdict_schema(JudgeKind::Numeric);
+        assert_eq!(schema["additionalProperties"], false);
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(required, ["value", "reason"]);
+    }
+
+    #[test]
+    fn parses_anthropic_success_with_usage() {
+        let raw = r#"{"content":[{"type":"text","text":"{\"value\": true}"}],
+            "stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":3}}"#;
+        let outcome = parse_chat_response(ApiVendor::Anthropic, raw).unwrap();
+        assert_eq!(outcome.text, "{\"value\": true}");
+        let usage = outcome.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(12));
+        assert_eq!(usage.output_tokens, Some(3));
+        assert!(usage.cost_usd.is_none());
+    }
+
+    #[test]
+    fn parses_openai_success_with_usage() {
+        let raw = r#"{"choices":[{"message":{"content":"{\"value\": 8}"}}],
+            "usage":{"prompt_tokens":20,"completion_tokens":4}}"#;
+        let outcome = parse_chat_response(ApiVendor::Openai, raw).unwrap();
+        assert_eq!(outcome.text, "{\"value\": 8}");
+        let usage = outcome.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(20));
+        assert_eq!(usage.output_tokens, Some(4));
+    }
+
+    #[test]
+    fn parses_and_classifies_api_errors() {
+        let auth = r#"{"error":{"type":"authentication_error","message":"bad key"}}"#;
+        let err = parse_chat_response(ApiVendor::Anthropic, auth).unwrap_err();
+        assert!(matches!(err, Error::Provider { kind: Some(k), .. } if k == "auth"));
+
+        let rate = r#"{"error":{"type":"rate_limit_exceeded","message":"slow down"}}"#;
+        let err = parse_chat_response(ApiVendor::Openai, rate).unwrap_err();
+        assert!(matches!(err, Error::Provider { kind: Some(k), .. } if k == "rate_limit"));
+    }
+
+    #[test]
+    fn empty_reply_is_an_error() {
+        let raw = r#"{"content":[],"stop_reason":"refusal"}"#;
+        assert!(parse_chat_response(ApiVendor::Anthropic, raw).is_err());
+    }
+
+    #[test]
+    fn classify_api_error_maps_known_kinds() {
+        assert_eq!(
+            classify_api_error(Some("invalid_api_key")).as_deref(),
+            Some("auth")
+        );
+        assert_eq!(
+            classify_api_error(Some("insufficient_quota")).as_deref(),
+            Some("quota")
+        );
+        assert_eq!(
+            classify_api_error(Some("not_found_error")).as_deref(),
+            Some("model_not_found")
+        );
+        assert_eq!(
+            classify_api_error(Some("overloaded_error")).as_deref(),
+            Some("overloaded")
+        );
+        assert_eq!(classify_api_error(Some("something_else")), None);
+        assert_eq!(classify_api_error(None), None);
+    }
+
+    #[test]
+    fn retryable_covers_transient_errors_only() {
+        let overloaded = r#"{"error":{"type":"overloaded_error","message":"busy"}}"#;
+        let err = parse_chat_response(ApiVendor::Anthropic, overloaded).unwrap_err();
+        assert!(is_retryable(&err), "overload should retry");
+
+        let rate = r#"{"error":{"type":"rate_limit_error","message":"slow"}}"#;
+        let err = parse_chat_response(ApiVendor::Anthropic, rate).unwrap_err();
+        assert!(is_retryable(&err), "rate limit should retry");
+
+        let auth = r#"{"error":{"type":"authentication_error","message":"bad key"}}"#;
+        let err = parse_chat_response(ApiVendor::Anthropic, auth).unwrap_err();
+        assert!(!is_retryable(&err), "auth must not retry");
+    }
+
+    #[test]
+    fn curl_escape_handles_quotes_and_backslashes() {
+        assert_eq!(curl_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+    }
+
+    /// A skill-running provider stub so the SplitProvider's delegation can be
+    /// checked without touching the network.
+    struct StubResponder;
+
+    impl Provider for StubResponder {
+        fn respond(
+            &self,
+            _platform: &str,
+            _model: &str,
+            _skill: &SkillRef<'_>,
+            _messages: &[Message],
+            _session: Option<&str>,
+        ) -> Result<AssistantTurn> {
+            Ok(AssistantTurn {
+                message: "stub reply".to_string(),
+                ..Default::default()
+            })
+        }
+
+        fn simulate_user(
+            &self,
+            _model: &str,
+            _persona: &str,
+            _messages: &[Message],
+        ) -> Result<UserTurn> {
+            unreachable!("split provider routes user simulation to the judge")
+        }
+
+        fn judge(
+            &self,
+            _model: &str,
+            _query: &JudgeQuery<'_>,
+            _messages: &[Message],
+        ) -> Result<JudgeVerdict> {
+            unreachable!("split provider routes judging to the judge")
+        }
+
+        fn supports_resume(&self, platform: &str) -> bool {
+            platform == "claude-code"
+        }
+    }
+
+    #[test]
+    fn split_provider_delegates_respond_and_resume() {
+        let split = SplitProvider::new(
+            Box::new(StubResponder),
+            ApiJudgeProvider::new(&api_config(ApiVendor::Anthropic)),
+        );
+        // respond + supports_resume go to the responder...
+        assert!(split.supports_resume("claude-code"));
+        assert!(!split.supports_resume("codex"));
+        let skill = SkillRef {
+            name: "s",
+            dir: "/tmp/s",
+            instructions: "do things",
+        };
+        let turn = split
+            .respond("claude-code", "m", &skill, &[], None)
+            .unwrap();
+        assert_eq!(turn.message, "stub reply");
+    }
+
+    #[test]
+    fn api_judge_does_not_run_skills() {
+        let provider = ApiJudgeProvider::new(&api_config(ApiVendor::Anthropic));
+        let skill = SkillRef {
+            name: "s",
+            dir: "/tmp/s",
+            instructions: "x",
+        };
+        assert!(provider.respond("p", "m", &skill, &[], None).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Subprocess-driven coverage: these spawn small shell scripts standing in
+    // for the provider command / oneharness / curl, so the actual process
+    // plumbing (`CommandProvider::call`, `OneharnessProvider::run`,
+    // `ApiJudgeProvider::run_curl`/`exec_curl`/`write_curl_config`) is exercised
+    // end to end without any network. Unix-only; the whole crate ships to a
+    // Linux/macOS matrix (see AGENTS.md "Stack and composition").
+
+    #[cfg(unix)]
+    mod subprocess {
+        // `std::io::Write` is already in scope via `super::*` (the module-level
+        // `use std::io::Write as _`), so `write_all` resolves without a re-import.
+        use super::*;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::PathBuf;
+
+        /// Write an executable shell script into a unique temp dir and return its
+        /// path. Each call gets its own directory so concurrent tests never race.
+        fn script(tag: &str, body: &str) -> PathBuf {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "skilltest-prov-{}-{tag}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("script.sh");
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(format!("#!/bin/sh\n{body}").as_bytes())
+                .unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+
+        fn skill_ref() -> SkillRef<'static> {
+            SkillRef {
+                name: "greeter",
+                dir: "/tmp/greeter",
+                instructions: "Be nice.",
+            }
+        }
+
+        // ---- CommandProvider over a real subprocess ----
+
+        #[test]
+        fn command_provider_respond_parses_response() {
+            // Echo a fixed respond payload; ignore stdin.
+            let bin = script(
+                "respond",
+                "cat >/dev/null\necho '{\"message\":\"hi there\",\"done\":true,\
+                 \"usage\":{\"input_tokens\":4,\"output_tokens\":2},\"session_id\":\"s1\"}'\n",
+            );
+            let provider = CommandProvider::new(vec![bin.to_string_lossy().into_owned()]).unwrap();
+            let turn = provider
+                .respond("demo", "fake", &skill_ref(), &[Message::user("hi")], None)
+                .unwrap();
+            assert_eq!(turn.message, "hi there");
+            assert!(turn.done);
+            assert_eq!(turn.session_id.as_deref(), Some("s1"));
+            assert_eq!(turn.usage.unwrap().input_tokens, Some(4));
+        }
+
+        #[test]
+        fn command_provider_user_and_judge_parse_responses() {
+            let user_bin = script(
+                "user",
+                "cat >/dev/null\necho '{\"message\":\"more please\",\"stop\":true}'\n",
+            );
+            let user_provider =
+                CommandProvider::new(vec![user_bin.to_string_lossy().into_owned()]).unwrap();
+            let user = user_provider.simulate_user("m", "persona", &[]).unwrap();
+            assert_eq!(user.message, "more please");
+            assert!(user.stop);
+
+            let judge_bin = script(
+                "judge",
+                "cat >/dev/null\necho '{\"value\":7.5,\"reason\":\"ok\"}'\n",
+            );
+            let judge_provider =
+                CommandProvider::new(vec![judge_bin.to_string_lossy().into_owned()]).unwrap();
+            let query = JudgeQuery {
+                kind: JudgeKind::Numeric,
+                criterion: "polite",
+                scale: Some((0.0, 10.0)),
+            };
+            let verdict = judge_provider.judge("m", &query, &[]).unwrap();
+            assert!(matches!(verdict.value, JudgeValue::Number(v) if (v - 7.5).abs() < 1e-9));
+            assert_eq!(verdict.reason, "ok");
+        }
+
+        #[test]
+        fn command_provider_surfaces_nonzero_exit() {
+            let bin = script("fail", "cat >/dev/null\necho 'boom' 1>&2\nexit 2\n");
+            let provider = CommandProvider::new(vec![bin.to_string_lossy().into_owned()]).unwrap();
+            let err = provider.simulate_user("m", "p", &[]).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("provider exited"), "got: {msg}");
+            assert!(msg.contains("boom"), "stderr is surfaced: {msg}");
+        }
+
+        #[test]
+        fn command_provider_rejects_empty_and_bad_output() {
+            let empty = script("empty", "cat >/dev/null\n");
+            let provider =
+                CommandProvider::new(vec![empty.to_string_lossy().into_owned()]).unwrap();
+            assert!(provider
+                .judge(
+                    "m",
+                    &JudgeQuery {
+                        kind: JudgeKind::Boolean,
+                        criterion: "x",
+                        scale: None
+                    },
+                    &[],
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("no output"));
+
+            let garbage = script("garbage", "cat >/dev/null\necho 'not json'\n");
+            let provider =
+                CommandProvider::new(vec![garbage.to_string_lossy().into_owned()]).unwrap();
+            assert!(provider
+                .respond("demo", "m", &skill_ref(), &[], None)
+                .unwrap_err()
+                .to_string()
+                .contains("not valid JSON"));
+        }
+
+        #[test]
+        fn command_provider_reports_missing_binary() {
+            let provider =
+                CommandProvider::new(vec!["/no/such/skilltest-provider-binary".to_string()])
+                    .unwrap();
+            let err = provider.simulate_user("m", "p", &[]).unwrap_err();
+            assert!(err.to_string().contains("could not run provider"));
+        }
+
+        #[test]
+        fn command_provider_session_is_threaded_into_request() {
+            // The script writes the request it received to a sidecar file so the
+            // test can assert the `session` field made it onto the wire.
+            let dir =
+                std::env::temp_dir().join(format!("skilltest-prov-sess-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let seen = dir.join("seen.json");
+            let bin = script(
+                "session",
+                &format!(
+                    "cat > '{}'\necho '{{\"message\":\"ok\"}}'\n",
+                    seen.display()
+                ),
+            );
+            let provider = CommandProvider::new(vec![bin.to_string_lossy().into_owned()]).unwrap();
+            provider
+                .respond(
+                    "demo",
+                    "m",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    Some("session-xyz"),
+                )
+                .unwrap();
+            let request = std::fs::read_to_string(&seen).unwrap();
+            assert!(
+                request.contains("\"session\":\"session-xyz\""),
+                "got: {request}"
+            );
+            assert!(request.contains("\"op\":\"respond\""));
+        }
+
+        #[test]
+        fn command_provider_threads_mocks_and_parses_records() {
+            // The script records the request and answers with mock_calls.
+            let dir =
+                std::env::temp_dir().join(format!("skilltest-prov-mocks-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let seen = dir.join("seen.json");
+            let bin = script(
+                "mocks",
+                &format!(
+                    "cat > '{}'\necho '{{\"message\":\"ok\",\"mock_calls\":[{{\"tool\":\"bash\",                     \"input\":{{\"command\":\"git push\"}},\"action\":\"stub\",\"rule\":0}}]}}'\n",
+                    seen.display()
+                ),
+            );
+            let provider = CommandProvider::new(vec![bin.to_string_lossy().into_owned()]).unwrap();
+            let rules = serde_json::json!({ "rules": [] });
+            let plan = MockPlan {
+                rules: Some(&rules),
+            };
+            let turn = provider
+                .respond_with_mocks("demo", "m", &skill_ref(), &[], None, Some(&plan))
+                .unwrap();
+            let records = turn.mock_calls.expect("channel was on");
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].action, "stub");
+            assert_eq!(records[0].rule, Some(0));
+            // The request carried the mocks block with the compiled rules.
+            let request = std::fs::read_to_string(&seen).unwrap();
+            assert!(
+                request.contains("\"mocks\":{\"rules\":{\"rules\":[]}}"),
+                "got: {request}"
+            );
+        }
+
+        #[test]
+        fn command_provider_ignoring_mocks_is_loud() {
+            // A provider that answers without `mock_calls` despite a plan has
+            // silently ignored the mocks — that must never pass vacuously.
+            let bin = script(
+                "mocks-ignored",
+                "cat >/dev/null\necho '{\"message\":\"ok\"}'\n",
+            );
+            let provider = CommandProvider::new(vec![bin.to_string_lossy().into_owned()]).unwrap();
+            let plan = MockPlan { rules: None };
+            let err = provider
+                .respond_with_mocks("demo", "m", &skill_ref(), &[], None, Some(&plan))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("ignored the request's `mocks`"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn default_provider_rejects_mocks_loudly() {
+            // A Provider impl without mock support (the trait default) must
+            // refuse a plan, never silently drop it.
+            let plan = MockPlan { rules: None };
+            let err = super::StubResponder
+                .respond_with_mocks("p", "m", &skill_ref(), &[], None, Some(&plan))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("does not support tool mocking"),
+                "{err}"
+            );
+            // And with no plan it delegates to the plain respond.
+            let turn = super::StubResponder
+                .respond_with_mocks("p", "m", &skill_ref(), &[], None, None)
+                .unwrap();
+            assert_eq!(turn.message, "stub reply");
+        }
+
+        #[test]
+        fn default_streaming_rejects_mocks_and_delegates_without() {
+            // The streaming default mirrors the buffered one: loud on a plan,
+            // plain replay otherwise.
+            let plan = MockPlan { rules: None };
+            let err = super::StubResponder
+                .respond_streaming_with_mocks(
+                    "p",
+                    "m",
+                    &skill_ref(),
+                    &[],
+                    None,
+                    Some(&plan),
+                    &mut |_| ControlFlow::Continue(()),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("does not support tool mocking"));
+            let turn = super::StubResponder
+                .respond_streaming_with_mocks("p", "m", &skill_ref(), &[], None, None, &mut |_| {
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert_eq!(turn.message, "stub reply");
+        }
+
+        #[test]
+        fn command_provider_streaming_with_mocks_replays_events() {
+            // The command protocol is buffered; its streaming path replays the
+            // finished turn's events and still carries the records.
+            let bin = script(
+                "mocks-stream",
+                "cat >/dev/null\necho '{\"message\":\"ok\",\"events\":[{\"kind\":\"tool_call\",\"name\":\"bash\",\"input\":{\"command\":\"ls\"},\"index\":0}],\"mock_calls\":[]}'\n",
+            );
+            let provider = CommandProvider::new(vec![bin.to_string_lossy().into_owned()]).unwrap();
+            let plan = MockPlan { rules: None };
+            let mut seen = 0usize;
+            let turn = provider
+                .respond_streaming_with_mocks(
+                    "demo",
+                    "m",
+                    &skill_ref(),
+                    &[],
+                    None,
+                    Some(&plan),
+                    &mut |event| {
+                        seen += 1;
+                        assert_eq!(event.name.as_deref(), Some("bash"));
+                        ControlFlow::Break(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(seen, 1);
+            assert_eq!(turn.mock_calls, Some(Vec::new()));
+        }
+
+        // ---- OneharnessProvider over a fake oneharness ----
+
+        fn oh_provider(bin: PathBuf) -> OneharnessProvider {
+            OneharnessProvider::new(&OneharnessConfig {
+                bin: bin.to_string_lossy().into_owned(),
+                judge_harness: "claude-code".to_string(),
+                timeout_secs: 30,
+            })
+        }
+
+        #[test]
+        fn oneharness_respond_extracts_text_and_session() {
+            let bin = script(
+                "oh-ok",
+                "cat >/dev/null\necho '{\"results\":[{\"status\":\"ok\",\
+                 \"text\":\"  hello back  \",\"session_id\":\"oh1\",\
+                 \"usage\":{\"input_tokens\":5}}]}'\n",
+            );
+            let turn = oh_provider(bin)
+                .respond(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    None,
+                )
+                .unwrap();
+            assert_eq!(turn.message, "hello back");
+            assert_eq!(turn.session_id.as_deref(), Some("oh1"));
+            assert_eq!(turn.usage.unwrap().input_tokens, Some(5));
+            assert!(turn.events.is_empty());
+        }
+
+        #[test]
+        fn oneharness_respond_surfaces_normalized_events() {
+            // oneharness `--events` populates a per-result `events` array; the
+            // provider lifts it onto the assistant turn so consumers can analyze
+            // what the skill did.
+            let bin = script(
+                "oh-events",
+                "cat >/dev/null\necho '{\"results\":[{\"status\":\"ok\",\
+                 \"text\":\"done\",\"events\":[{\"kind\":\"tool_call\",\"name\":\"bash\",\
+                 \"input\":{\"command\":\"git commit -m x\"},\"output\":\"ok\",\"index\":0}]}]}'\n",
+            );
+            let turn = oh_provider(bin)
+                .respond(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    None,
+                )
+                .unwrap();
+            assert_eq!(turn.events.len(), 1);
+            assert_eq!(turn.events[0].kind, "tool_call");
+            assert_eq!(turn.events[0].name.as_deref(), Some("bash"));
+            assert_eq!(
+                turn.events[0].input,
+                Some(serde_json::json!({"command": "git commit -m x"}))
+            );
+            assert_eq!(turn.events[0].output.as_deref(), Some("ok"));
+        }
+
+        #[test]
+        fn oneharness_respond_events_absent_is_empty_not_error() {
+            // A harness that exposes no tool transcript yields no `events`; the
+            // turn simply carries an empty list (never an error).
+            let bin = script(
+                "oh-noevents",
+                "cat >/dev/null\necho '{\"results\":[{\"status\":\"ok\",\"text\":\"hi\"}]}'\n",
+            );
+            let turn = oh_provider(bin)
+                .respond("goose", "m", &skill_ref(), &[Message::user("hi")], None)
+                .unwrap();
+            assert!(turn.events.is_empty());
+        }
+
+        #[test]
+        fn oneharness_stream_forwards_events_then_parses_the_result() {
+            // `oneharness run --stream` emits one NDJSON `{"type":"event",…}` line
+            // per tool event, then a terminal `{"type":"result","report":{…}}`.
+            // `respond_streaming` forwards each event live and returns the turn
+            // parsed from the result.
+            let bin = script(
+                "oh-stream",
+                "cat >/dev/null\n\
+                 printf '%s\\n' '{\"type\":\"event\",\"event\":{\"kind\":\"tool_call\",\
+                 \"name\":\"bash\",\"input\":{\"command\":\"ls\"},\"index\":0}}'\n\
+                 printf '%s\\n' '{\"type\":\"result\",\"report\":{\"results\":[{\"status\":\"ok\",\
+                 \"text\":\"  done  \",\"session_id\":\"s1\",\"usage\":{\"input_tokens\":7}}]}}'\n",
+            );
+            let mut seen = Vec::new();
+            let turn = oh_provider(bin)
+                .respond_streaming(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    None,
+                    &mut |event| {
+                        seen.push(event.name.clone());
+                        ControlFlow::Continue(())
+                    },
+                )
+                .unwrap();
+            // The event was forwarded live, and the result was parsed for the turn.
+            assert_eq!(seen, vec![Some("bash".to_string())]);
+            assert_eq!(turn.message, "done");
+            assert_eq!(turn.session_id.as_deref(), Some("s1"));
+            assert_eq!(turn.usage.unwrap().input_tokens, Some(7));
+            assert_eq!(turn.events.len(), 1);
+            assert_eq!(turn.events[0].name.as_deref(), Some("bash"));
+        }
+
+        #[test]
+        fn oneharness_stream_short_circuits_on_break() {
+            // The sink breaks on the first event; the oneharness child is killed
+            // and the later events/result are never delivered. The turn carries
+            // only the events seen before the abort.
+            let bin = script(
+                "oh-stream-abort",
+                "cat >/dev/null\n\
+                 printf '%s\\n' '{\"type\":\"event\",\"event\":{\"kind\":\"tool_call\",\
+                 \"name\":\"rm\",\"input\":{\"command\":\"rm -rf /\"},\"index\":0}}'\n\
+                 printf '%s\\n' '{\"type\":\"event\",\"event\":{\"kind\":\"tool_call\",\
+                 \"name\":\"bash\",\"input\":{\"command\":\"ls\"},\"index\":1}}'\n\
+                 printf '%s\\n' '{\"type\":\"result\",\"report\":{\"results\":[{\"status\":\"ok\",\
+                 \"text\":\"done\"}]}}'\n",
+            );
+            let mut seen = 0usize;
+            let turn = oh_provider(bin)
+                .respond_streaming(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    None,
+                    &mut |event| {
+                        seen += 1;
+                        assert_eq!(event.name.as_deref(), Some("rm"));
+                        ControlFlow::Break(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(seen, 1, "aborted after the first event");
+            assert_eq!(turn.events.len(), 1);
+            assert_eq!(turn.events[0].name.as_deref(), Some("rm"));
+            // Torn off before the result line, so no reply text.
+            assert!(turn.message.is_empty());
+        }
+
+        #[test]
+        fn oneharness_stream_errors_when_no_result_line() {
+            // A stream that ends without a terminal `result` line is a protocol
+            // error (distinct from a deliberate abort).
+            let bin = script(
+                "oh-stream-noresult",
+                "cat >/dev/null\n\
+                 printf '%s\\n' '{\"type\":\"event\",\"event\":{\"kind\":\"tool_call\",\
+                 \"name\":\"bash\",\"input\":{},\"index\":0}}'\n",
+            );
+            let err = oh_provider(bin)
+                .respond_streaming(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    None,
+                    &mut |_| ControlFlow::Continue(()),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Provider { .. }),
+                "expected a provider error, got: {err:?}"
+            );
+        }
+
+        #[test]
+        fn oneharness_buffered_run_passes_events_and_omits_mode() {
+            // The buffered path uses `--compact --events` and — deliberately —
+            // passes no `--mode` (oneharness's default applies).
+            let bin = script(
+                "oh-args",
+                "d=$(dirname \"$0\"); printf '%s\\n' \"$@\" > \"$d/args\"\n\
+                 cat >/dev/null\necho '{\"results\":[{\"status\":\"ok\",\"text\":\"hi\"}]}'\n",
+            );
+            let dir = bin.parent().unwrap().to_path_buf();
+            oh_provider(bin)
+                .respond(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    None,
+                )
+                .unwrap();
+            let args: Vec<String> = std::fs::read_to_string(dir.join("args"))
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert!(args.iter().any(|a| a == "--events"), "got: {args:?}");
+            assert!(args.iter().any(|a| a == "--compact"), "got: {args:?}");
+            assert!(!args.iter().any(|a| a == "--mode"), "got: {args:?}");
+            assert!(!args.iter().any(|a| a == "--stream"), "got: {args:?}");
+        }
+
+        #[test]
+        fn oneharness_stream_run_passes_stream_and_omits_mode() {
+            // The streaming path uses `--stream --events` and — like the buffered
+            // path — passes no `--mode`.
+            let bin = script(
+                "oh-args-stream",
+                "d=$(dirname \"$0\"); printf '%s\\n' \"$@\" > \"$d/args\"\n\
+                 cat >/dev/null\n\
+                 printf '%s\\n' '{\"type\":\"result\",\"report\":{\"results\":[{\"status\":\"ok\",\
+                 \"text\":\"hi\"}]}}'\n",
+            );
+            let dir = bin.parent().unwrap().to_path_buf();
+            oh_provider(bin)
+                .respond_streaming(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    None,
+                    &mut |_| ControlFlow::Continue(()),
+                )
+                .unwrap();
+            let args: Vec<String> = std::fs::read_to_string(dir.join("args"))
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert!(args.iter().any(|a| a == "--stream"), "got: {args:?}");
+            assert!(args.iter().any(|a| a == "--events"), "got: {args:?}");
+            assert!(!args.iter().any(|a| a == "--mode"), "got: {args:?}");
+            assert!(!args.iter().any(|a| a == "--compact"), "got: {args:?}");
+        }
+
+        #[test]
+        fn oneharness_falls_back_to_stdout_when_text_null() {
+            let bin = script(
+                "oh-fallback",
+                "cat >/dev/null\necho '{\"results\":[{\"status\":\"ok\",\
+                 \"stdout\":\"raw reply\"}]}'\n",
+            );
+            let user = oh_provider(bin).simulate_user("m", "persona", &[]).unwrap();
+            assert_eq!(user.message, "raw reply");
+        }
+
+        #[test]
+        fn oneharness_judge_parses_verdict() {
+            let bin = script(
+                "oh-judge",
+                "cat >/dev/null\necho '{\"results\":[{\"status\":\"ok\",\
+                 \"text\":\"{\\\"value\\\": true, \\\"reason\\\": \\\"good\\\"}\"}]}'\n",
+            );
+            let query = JudgeQuery {
+                kind: JudgeKind::Boolean,
+                criterion: "polite",
+                scale: None,
+            };
+            let verdict = oh_provider(bin).judge("m", &query, &[]).unwrap();
+            assert!(matches!(verdict.value, JudgeValue::Bool(true)));
+            assert_eq!(verdict.reason, "good");
+        }
+
+        #[test]
+        fn oneharness_classifies_failure_kind() {
+            let bin = script(
+                "oh-auth",
+                "cat >/dev/null\necho '{\"results\":[{\"status\":\"error\",\
+                 \"failure_kind\":\"auth\",\"error\":\"no creds\"}]}'\n",
+            );
+            let err = oh_provider(bin)
+                .respond("claude-code", "m", &skill_ref(), &[], None)
+                .unwrap_err();
+            assert!(matches!(err, Error::Provider { kind: Some(k), .. } if k == "auth"));
+        }
+
+        #[test]
+        fn oneharness_reports_status_without_failure_kind() {
+            let bin = script(
+                "oh-err",
+                "cat >/dev/null\necho '{\"results\":[{\"status\":\"timeout\",\
+                 \"stderr\":\"deadline\"}]}'\n",
+            );
+            let err = oh_provider(bin).simulate_user("m", "p", &[]).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("harness run failed"), "got: {msg}");
+            assert!(msg.contains("deadline"));
+        }
+
+        #[test]
+        fn oneharness_errors_on_unparseable_output_and_no_results() {
+            let garbage = script(
+                "oh-garbage",
+                "cat >/dev/null\necho 'not json' 1>&2\necho 'x'\n",
+            );
+            assert!(oh_provider(garbage)
+                .simulate_user("m", "p", &[])
+                .unwrap_err()
+                .to_string()
+                .contains("could not parse oneharness output"));
+
+            let empty = script("oh-empty", "cat >/dev/null\necho '{\"results\":[]}'\n");
+            assert!(oh_provider(empty)
+                .simulate_user("m", "p", &[])
+                .unwrap_err()
+                .to_string()
+                .contains("no results"));
+        }
+
+        #[test]
+        fn oneharness_errors_when_no_text_or_stdout() {
+            let bin = script(
+                "oh-silent",
+                "cat >/dev/null\necho '{\"results\":[{\"status\":\"ok\"}]}'\n",
+            );
+            assert!(oh_provider(bin)
+                .respond("claude-code", "m", &skill_ref(), &[], None)
+                .unwrap_err()
+                .to_string()
+                .contains("neither extractable text nor stdout"));
+        }
+
+        #[test]
+        fn oneharness_respond_resume_sends_only_latest_message() {
+            // Capture the prompt (stdin) and the argv to assert resume behavior:
+            // with a session, only the last user message is sent and --resume is
+            // forwarded; without, the whole transcript is inlined.
+            let dir =
+                std::env::temp_dir().join(format!("skilltest-oh-resume-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let prompt_file = dir.join("prompt.txt");
+            let argv_file = dir.join("argv.txt");
+            let bin = script(
+                "oh-resume",
+                &format!(
+                    "echo \"$@\" > '{}'\ncat > '{}'\necho '{{\"results\":[{{\"status\":\"ok\",\"text\":\"ok\"}}]}}'\n",
+                    argv_file.display(),
+                    prompt_file.display(),
+                ),
+            );
+            let messages = [
+                Message::user("first"),
+                Message::assistant("reply"),
+                Message::user("second"),
+            ];
+            oh_provider(bin.clone())
+                .respond(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &messages,
+                    Some("sess-1"),
+                )
+                .unwrap();
+            let prompt = std::fs::read_to_string(&prompt_file).unwrap();
+            assert_eq!(
+                prompt.trim(),
+                "second",
+                "resume sends only the latest user message"
+            );
+            let argv = std::fs::read_to_string(&argv_file).unwrap();
+            assert!(argv.contains("--resume sess-1"), "argv: {argv}");
+            assert!(
+                argv.contains("--system"),
+                "skill is the system prompt: {argv}"
+            );
+        }
+
+        #[test]
+        fn oneharness_omits_model_flag_when_model_empty() {
+            let dir =
+                std::env::temp_dir().join(format!("skilltest-oh-model-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let argv_file = dir.join("argv.txt");
+            let bin = script(
+                "oh-nomodel",
+                &format!(
+                    "echo \"$@\" > '{}'\ncat >/dev/null\necho '{{\"results\":[{{\"status\":\"ok\",\"text\":\"ok\"}}]}}'\n",
+                    argv_file.display(),
+                ),
+            );
+            oh_provider(bin)
+                .respond("cursor", "", &skill_ref(), &[Message::user("hi")], None)
+                .unwrap();
+            let argv = std::fs::read_to_string(&argv_file).unwrap();
+            assert!(
+                !argv.contains("--model"),
+                "empty model omits the flag: {argv}"
+            );
+        }
+
+        #[test]
+        fn oneharness_reports_missing_binary() {
+            let provider = oh_provider(PathBuf::from("/no/such/oneharness-binary"));
+            let err = provider
+                .respond("claude-code", "m", &skill_ref(), &[], None)
+                .unwrap_err();
+            assert!(err.to_string().contains("could not run"));
+        }
+
+        #[test]
+        fn oneharness_respond_with_mocks_passes_flags_and_reads_spy_log() {
+            // The fake oneharness extracts --mock-rules/--spy-file from its
+            // argv, copies the rules it was handed to a sidecar, and appends
+            // spy lines the way `oneharness mock` would.
+            let dir =
+                std::env::temp_dir().join(format!("skilltest-oh-mocks-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let rules_seen = dir.join("rules-seen.json");
+            let bin = script(
+                "oh-mocks",
+                &format!(
+                    r#"rules=""; spy=""
+while [ $# -gt 0 ]; do
+  [ "$1" = "--mock-rules" ] && rules="$2"
+  [ "$1" = "--spy-file" ] && spy="$2"
+  shift
+done
+cat >/dev/null
+cp "$rules" '{seen}'
+printf '%s
+' '{{"harness":"claude-code","event":{{"tool_name":"Bash","tool_input":{{"command":"git push"}}}},"action":"stub","rule":0}}' >> "$spy"
+printf '%s
+' '{{"harness":"claude-code","event":{{"tool_name":"Bash","tool_input":{{"command":"ls"}}}},"action":"allow","rule":null}}' >> "$spy"
+echo '{{"results":[{{"status":"ok","text":"done"}}]}}'
+"#,
+                    seen = rules_seen.display(),
+                ),
+            );
+            let rules = serde_json::json!({ "rules": [
+                { "match": { "event_contains": "git push" },
+                  "action": { "stub": { "output": "up-to-date", "exit_code": 0 } } }
+            ]});
+            let plan = MockPlan {
+                rules: Some(&rules),
+            };
+            let turn = oh_provider(bin)
+                .respond_with_mocks(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    None,
+                    Some(&plan),
+                )
+                .unwrap();
+            // The compiled rules reached oneharness verbatim.
+            let seen: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&rules_seen).unwrap()).unwrap();
+            assert_eq!(seen, rules);
+            // The spy log came back as records, original inputs intact.
+            let records = turn.mock_calls.expect("channel was on");
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].action, "stub");
+            assert_eq!(records[0].rule, Some(0));
+            assert_eq!(records[0].input.as_ref().unwrap()["command"], "git push");
+            assert_eq!(records[1].action, "allow");
+        }
+
+        #[test]
+        fn oneharness_spy_only_plan_omits_rules_flag_and_missing_log_is_empty() {
+            // A spy-only plan (no rules): no --mock-rules flag, --spy-file
+            // still passed; a run whose hook never fired leaves no log, which
+            // reads as zero records — the channel stays Some.
+            let dir =
+                std::env::temp_dir().join(format!("skilltest-oh-spyonly-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let argv_file = dir.join("argv.txt");
+            let bin = script(
+                "oh-spyonly",
+                &format!(
+                    "echo \"$@\" > '{}'\ncat >/dev/null\necho '{{\"results\":[{{\"status\":\"ok\",\"text\":\"ok\"}}]}}'\n",
+                    argv_file.display(),
+                ),
+            );
+            let plan = MockPlan { rules: None };
+            let turn = oh_provider(bin)
+                .respond_with_mocks(
+                    "claude-code",
+                    "sonnet",
+                    &skill_ref(),
+                    &[Message::user("hi")],
+                    None,
+                    Some(&plan),
+                )
+                .unwrap();
+            assert_eq!(turn.mock_calls, Some(Vec::new()));
+            let argv = std::fs::read_to_string(&argv_file).unwrap();
+            assert!(argv.contains("--spy-file"), "argv: {argv}");
+            assert!(!argv.contains("--mock-rules"), "argv: {argv}");
+        }
+
+        // ---- ApiJudgeProvider over a fake curl ----
+
+        fn api_provider_with_curl(curl: PathBuf, vendor: ApiVendor) -> ApiJudgeProvider {
+            ApiJudgeProvider::new(&ApiJudgeConfig {
+                vendor,
+                api_key_env: Some("SKILLTEST_TEST_API_KEY".to_string()),
+                base_url: Some("https://example.invalid/v1".to_string()),
+                timeout_secs: 5,
+                curl_bin: curl.to_string_lossy().into_owned(),
+                strict_json: true,
+            })
+        }
+
+        #[test]
+        fn api_judge_judges_through_fake_curl() {
+            // The fake curl echoes an Anthropic-shaped success body.
+            let curl = script(
+                "curl-ok",
+                "cat >/dev/null\necho '{\"content\":[{\"type\":\"text\",\
+                 \"text\":\"{\\\"value\\\": true, \\\"reason\\\": \\\"polite\\\"}\"}],\
+                 \"usage\":{\"input_tokens\":9,\"output_tokens\":3}}'\n",
+            );
+            std::env::set_var("SKILLTEST_TEST_API_KEY", "sk-test");
+            let provider = api_provider_with_curl(curl, ApiVendor::Anthropic);
+            let query = JudgeQuery {
+                kind: JudgeKind::Boolean,
+                criterion: "polite",
+                scale: None,
+            };
+            let verdict = provider
+                .judge("claude-x", &query, &[Message::user("hi")])
+                .unwrap();
+            assert!(matches!(verdict.value, JudgeValue::Bool(true)));
+            assert_eq!(verdict.usage.unwrap().input_tokens, Some(9));
+            std::env::remove_var("SKILLTEST_TEST_API_KEY");
+        }
+
+        #[test]
+        fn api_judge_simulates_user_through_fake_curl() {
+            let curl = script(
+                "curl-user",
+                "cat >/dev/null\necho '{\"choices\":[{\"message\":\
+                 {\"content\":\"sure, go on\"}}]}'\n",
+            );
+            std::env::set_var("SKILLTEST_TEST_API_KEY", "sk-test");
+            let provider = api_provider_with_curl(curl, ApiVendor::Openai);
+            let user = provider.simulate_user("gpt-x", "a patient", &[]).unwrap();
+            assert_eq!(user.message, "sure, go on");
+            std::env::remove_var("SKILLTEST_TEST_API_KEY");
+        }
+
+        #[test]
+        fn api_judge_errors_when_key_absent() {
+            let curl = script("curl-unused", "cat >/dev/null\necho '{}'\n");
+            std::env::remove_var("SKILLTEST_TEST_API_KEY");
+            let provider = api_provider_with_curl(curl, ApiVendor::Anthropic);
+            let err = provider
+                .judge(
+                    "m",
+                    &JudgeQuery {
+                        kind: JudgeKind::Boolean,
+                        criterion: "x",
+                        scale: None,
+                    },
+                    &[],
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::Provider { kind: Some(k), .. } if k == "auth"));
+        }
+
+        #[test]
+        fn api_judge_surfaces_curl_failure() {
+            let curl = script(
+                "curl-fail",
+                "cat >/dev/null\necho 'curl: (6) bad host' 1>&2\nexit 6\n",
+            );
+            std::env::set_var("SKILLTEST_TEST_API_KEY", "sk-test");
+            let provider = api_provider_with_curl(curl, ApiVendor::Anthropic);
+            let err = provider
+                .judge(
+                    "m",
+                    &JudgeQuery {
+                        kind: JudgeKind::Boolean,
+                        criterion: "x",
+                        scale: None,
+                    },
+                    &[],
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("curl failed"));
+            std::env::remove_var("SKILLTEST_TEST_API_KEY");
+        }
+
+        #[test]
+        fn write_curl_config_sets_private_mode_and_headers() {
+            let dir = std::env::temp_dir().join(format!("skilltest-cfg-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("c.cfg");
+            write_curl_config(
+                &path,
+                "https://api.example/v1",
+                &[("x-api-key".to_string(), "secret\"quote".to_string())],
+                42,
+            )
+            .unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("url = \"https://api.example/v1\""));
+            assert!(text.contains("max-time = 42"));
+            // The quote in the header value is escaped.
+            assert!(text.contains("secret\\\"quote"), "escaped header: {text}");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "config is private");
+        }
+
+        #[test]
+        fn api_judge_retries_a_transient_error_then_succeeds() {
+            // The fake curl returns an overloaded error on its first invocation
+            // and a success on the second, so the retry path in `chat` is taken.
+            let dir = std::env::temp_dir().join(format!("skilltest-retry-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let counter = dir.join("n");
+            let curl = script(
+                "curl-retry",
+                &format!(
+                    "cat >/dev/null\nif [ -f '{c}' ]; then \
+                       echo '{{\"content\":[{{\"type\":\"text\",\"text\":\"{{\\\"value\\\": true, \\\"reason\\\": \\\"ok\\\"}}\"}}]}}'; \
+                     else touch '{c}'; \
+                       echo '{{\"error\":{{\"type\":\"overloaded_error\",\"message\":\"busy\"}}}}'; \
+                     fi\n",
+                    c = counter.display(),
+                ),
+            );
+            std::env::set_var("SKILLTEST_TEST_API_KEY", "sk-test");
+            let provider = api_provider_with_curl(curl, ApiVendor::Anthropic);
+            let verdict = provider
+                .judge(
+                    "m",
+                    &JudgeQuery {
+                        kind: JudgeKind::Boolean,
+                        criterion: "x",
+                        scale: None,
+                    },
+                    &[],
+                )
+                .unwrap();
+            assert!(matches!(verdict.value, JudgeValue::Bool(true)));
+            std::env::remove_var("SKILLTEST_TEST_API_KEY");
+        }
+
+        #[test]
+        fn api_judge_gives_up_after_max_retries() {
+            // Always overloaded: the loop exhausts MAX_RETRIES and surfaces it.
+            let curl = script(
+                "curl-busy",
+                "cat >/dev/null\necho '{\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}'\n",
+            );
+            std::env::set_var("SKILLTEST_TEST_API_KEY", "sk-test");
+            let provider = api_provider_with_curl(curl, ApiVendor::Anthropic);
+            let err = provider
+                .judge(
+                    "m",
+                    &JudgeQuery {
+                        kind: JudgeKind::Boolean,
+                        criterion: "x",
+                        scale: None,
+                    },
+                    &[],
+                )
+                .unwrap_err();
+            assert!(matches!(err, Error::Provider { kind: Some(k), .. } if k == "overloaded"));
+            std::env::remove_var("SKILLTEST_TEST_API_KEY");
+        }
+
+        #[test]
+        fn api_judge_reports_missing_curl_binary() {
+            std::env::set_var("SKILLTEST_TEST_API_KEY", "sk-test");
+            let provider =
+                api_provider_with_curl(PathBuf::from("/no/such/curl-binary"), ApiVendor::Anthropic);
+            let err = provider
+                .judge(
+                    "m",
+                    &JudgeQuery {
+                        kind: JudgeKind::Boolean,
+                        criterion: "x",
+                        scale: None,
+                    },
+                    &[],
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("could not run"));
+            std::env::remove_var("SKILLTEST_TEST_API_KEY");
+        }
+
+        #[test]
+        fn api_judge_surfaces_unparseable_response() {
+            let curl = script("curl-garbage", "cat >/dev/null\necho 'not json at all'\n");
+            std::env::set_var("SKILLTEST_TEST_API_KEY", "sk-test");
+            let provider = api_provider_with_curl(curl, ApiVendor::Openai);
+            let err = provider
+                .judge(
+                    "m",
+                    &JudgeQuery {
+                        kind: JudgeKind::Boolean,
+                        criterion: "x",
+                        scale: None,
+                    },
+                    &[],
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("could not parse API response"));
+            std::env::remove_var("SKILLTEST_TEST_API_KEY");
+        }
+
+        #[test]
+        fn split_provider_routes_judge_and_user_through_the_api() {
+            // A SplitProvider's judge/simulate_user must hit the API judge (the
+            // fake curl), while respond goes to the stub responder.
+            let curl = script(
+                "split-curl",
+                "cat >/dev/null\necho '{\"content\":[{\"type\":\"text\",\
+                 \"text\":\"{\\\"value\\\": true, \\\"reason\\\": \\\"ok\\\"}\"}]}'\n",
+            );
+            std::env::set_var("SKILLTEST_TEST_API_KEY", "sk-test");
+            let judge = api_provider_with_curl(curl, ApiVendor::Anthropic);
+            let split = SplitProvider::new(Box::new(super::StubResponder), judge);
+            let verdict = split
+                .judge(
+                    "m",
+                    &JudgeQuery {
+                        kind: JudgeKind::Boolean,
+                        criterion: "polite",
+                        scale: None,
+                    },
+                    &[],
+                )
+                .unwrap();
+            assert!(matches!(verdict.value, JudgeValue::Bool(true)));
+            std::env::remove_var("SKILLTEST_TEST_API_KEY");
+        }
+
+        #[test]
+        fn oneharness_numeric_judge_uses_numeric_prompt() {
+            // A numeric judge exercises the numeric branch of build_judge_prompt
+            // (the scale text) and the numeric verdict parse path.
+            let dir = std::env::temp_dir().join(format!("skilltest-ohnum-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let prompt_file = dir.join("prompt.txt");
+            let bin = script(
+                "oh-numeric",
+                &format!(
+                    "cat > '{}'\necho '{{\"results\":[{{\"status\":\"ok\",\"text\":\"{{\\\"value\\\": 8.5, \\\"reason\\\": \\\"warm\\\"}}\"}}]}}'\n",
+                    prompt_file.display(),
+                ),
+            );
+            let query = JudgeQuery {
+                kind: JudgeKind::Numeric,
+                criterion: "warmth",
+                scale: Some((0.0, 10.0)),
+            };
+            let verdict = oh_provider(bin)
+                .judge("m", &query, &[Message::assistant("hi")])
+                .unwrap();
+            assert!(matches!(verdict.value, JudgeValue::Number(v) if (v - 8.5).abs() < 1e-9));
+            let prompt = std::fs::read_to_string(&prompt_file).unwrap();
+            assert!(
+                prompt.contains("scale from 0 to 10"),
+                "numeric prompt: {prompt}"
+            );
+        }
+
+        #[test]
+        fn supports_resume_method_matches_free_function() {
+            let provider = oh_provider(PathBuf::from("/bin/true"));
+            assert!(provider.supports_resume("claude-code"));
+            assert!(!provider.supports_resume("codex"));
+        }
+    }
+
+    // Non-subprocess error-path coverage for the verdict parser and the
+    // classified-error fallback.
+
+    #[test]
+    fn parse_verdict_rejects_missing_object_and_value() {
+        // No JSON object at all.
+        assert!(parse_verdict(JudgeKind::Boolean, "just prose, no braces").is_err());
+        // A JSON object with no `value` field.
+        assert!(parse_verdict(JudgeKind::Boolean, "{\"reason\": \"x\"}").is_err());
+        // Malformed JSON inside the braces.
+        assert!(parse_verdict(JudgeKind::Numeric, "{not: valid}").is_err());
+    }
+
+    #[test]
+    fn extract_json_object_handles_reversed_braces() {
+        // A stray `}` before `{` is not a valid object span.
+        assert_eq!(extract_json_object("} then {"), None);
+    }
+
+    #[test]
+    fn unclassified_api_error_falls_back_to_plain_provider_error() {
+        // An error type we don't classify becomes an unclassified provider error.
+        let raw = r#"{"error":{"type":"some_new_error","message":"odd"}}"#;
+        let err = parse_chat_response(ApiVendor::Openai, raw).unwrap_err();
+        assert!(matches!(err, Error::Provider { kind: None, .. }));
+        assert!(err.to_string().contains("odd"));
+    }
+
+    #[test]
+    fn openai_empty_choice_text_is_an_error() {
+        let raw = r#"{"choices":[]}"#;
+        assert!(parse_chat_response(ApiVendor::Openai, raw).is_err());
+    }
+
+    #[test]
+    fn truncate_for_error_caps_length_on_a_char_boundary() {
+        let long = "x".repeat(1000);
+        assert_eq!(truncate_for_error(&long).chars().count(), 500);
+    }
+}

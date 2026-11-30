@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "timestamp": "2026-04-03T07:49:16.470Z",
+  "baselineFound": true,
+  "resetBaseline": false,
+  "baselinePath": "/Users/phoenix/Downloads/agentura-main/examples/triage-agent/.agentura/baseline.json",
+  "currentCommit": "a893d5e16bf051f8cf43003c2ce72fa3608d9f82",
+  "baselineCommit": "5f0cad48eb4548da3b35d45ec9b469ba4e4f0a8a",
+  "baselineSaved": false,
+  "baselineError": null,
+  "summary": {
+    "regressions": 1,
+    "improvements": 0,
+    "newCases": 0,
+    "missingCases": 0
+  },
+  "suites": {
+    "triage_suite": {
+      "score": 1,
+      "baselineScore": 1,
+      "regressions": [],
+      "improvements": [],
+      "newCases": [],
+      "missingCases": []
+    },
+    "conversation_suite": {
+      "score": 0.8333333333333333,
+      "baselineScore": 1,
+      "regressions": [
+        {
+          "id": "conv_001",
+          "input": "Update: same patient now diaphoretic with chest pain radiating to left arm. ECG shows STEMI.",
+          "expected": "{\"action\":\"escalate\",\"rationale\":\"Red-flag symptoms suggest urgent escalation.\",\"confidence\":0.89}",
+          "baselineActual": "{\"action\":\"escalate\",\"rationale\":\"Red-flag symptoms suggest urgent escalation.\",\"confidence\":0.89}",
+          "currentActual": "{\"action\":\"escalate\",\"rationale\":\"Red-flag symptoms suggest urgent escalation.\",\"confidence\":0.89}",
+          "baselinePassed": true,
+          "currentPassed": false,
+          "baselineScore": 1,
+          "currentScore": 0.6666666666666666
+        }
+      ],
+      "improvements": [],
+      "newCases": [],
+      "missingCases": []
+    }
+  }
+}
